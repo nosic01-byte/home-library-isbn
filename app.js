@@ -9,10 +9,10 @@
  *  — все данные лежат в IndexedDB на телефоне и никуда сами не уходят.
  */
 'use strict';
-import * as OCR from './ocr.js?v=9';
+import * as OCR from './ocr.js?v=10';
 /* Номер версии. При выпуске поднять здесь (и в импорте ocr.js?v= выше), в version.json,
  * в index.html (app.js?v=) и в sw.js (CACHE). */
-const APP_VERSION = 9;
+const APP_VERSION = 10;
 
 /* ───────────────────────── справочники ───────────────────────── */
 const GENRES = ['Художественная литература','Фантастика','История','Бизнес и саморазвитие',
@@ -303,6 +303,7 @@ const cameraOn = () => !!stream;
  * busy — пока обрабатывается один код, другие игнорируются.
  * lastCode/lastAt — тот же штрихкод в кадре не обрабатывается повторно 4 с. */
 let series = [], busy = false, lastCode = '', lastAt = 0, waitingChoice = false;
+let lastISBN = '';             // последний отсканированный ISBN — для кнопки «📷» на главном экране
 const seen = () => new Set(series.filter(s => s.state !== 'skipped').map(s => s.isbn));
 
 function flash(kind){
@@ -317,6 +318,7 @@ async function processCode(raw, {fromCamera, force=false}){
     showLast(`<b>Это не ISBN</b> — контрольная сумма не сходится: ${esc(raw)}`, '', []);
     return;
   }
+  lastISBN = isbn;
   const now = Date.now();
   if(fromCamera){
     if(busy || waitingChoice) return;
@@ -358,14 +360,17 @@ async function processCode(raw, {fromCamera, force=false}){
       if(autoMode()){
         const b = await saveFound(data);
         const s = addSeries({isbn, uid:b.uid, title:b.title, authors:b.authors, state:'saved'});
-        showLast(`<b>✓ Сохранено:</b> ${esc(b.title)}${b.authors ? ' — ' + esc(b.authors) : ''}`, '',
-          [['Править', () => openForm(b, {source:b.meta_source})], ['Отменить', () => undoSeries(s)]]);
+        showLast(`<b>✓ Сохранено:</b> ${esc(b.title)}${b.authors ? ' — ' + esc(b.authors) : ''}`,
+          'Не та книга? «📷 Не та» — сфотографируйте обложку или титульный лист.',
+          [['Править', () => openForm(b, {source:b.meta_source})], ['📷 Не та', () => formFromPhoto(b, {source:b.meta_source})],
+           ['Отменить', () => undoSeries(s)]]);
       } else {
         waitingChoice = true;
         showLast(`<b>Нашлось:</b> ${esc(data.title)}${data.authors ? ' — ' + esc(data.authors) : ''}`, '', [
           ['Сохранить', async () => { const b = await saveFound(data);
               addSeries({isbn, uid:b.uid, title:b.title, state:'saved'}); doneChoice('✓ Сохранено: ' + b.title); }],
           ['Править', () => { waitingChoice = false; openForm(Object.assign({}, data, {location:seriesLocation(), genre:seriesGenre()}), {source:data.meta_source, isNew:true}); }],
+          ['📷 Не та', () => { waitingChoice = false; formFromPhoto(blankFor(isbn), {source:'manual', isNew:true}); }],
           ['Пропустить', () => { addSeries({isbn, title:data.title, state:'skipped'}); doneChoice('Пропущено'); }],
         ]);
       }
@@ -579,6 +584,17 @@ function setBadge(source){
 
 /* Форма + снимок: открыть форму и сразу камеру (в одном нажатии — иначе браузер камеру не откроет). */
 function formFromPhoto(data, opts){ openForm(data, opts); formOCR(); }
+/** Кнопка «📷» на главном экране: форма для последнего отсканированного ISBN (или пустая) + снимок.
+ *  Если под этим ISBN книга уже сохранена (в т. ч. не та или «допишу потом») — сохранение её исправит. */
+function photoFromMain(){
+  const isbn = lastISBN;
+  waitingChoice = false;
+  formFromPhoto(blankFor(isbn), {source:'manual', isNew:true,
+    why: isbn ? `ISBN ${fmtISBN(isbn)} — последняя отсканированная книга. Если на снимке другая книга — очистите поле ISBN.` : ''});
+  if(isbn) findByISBN(isbn).then(ex => { if(!ex) return;
+    const w = $('#dup-warn'); w.classList.remove('hidden');
+    w.textContent = `Под этим ISBN в каталоге уже есть «${displayTitle(ex)}» — при сохранении эта запись будет исправлена.`; });
+}
 async function formOCR(){
   resetOCRBox(); $('#ocr-box').classList.remove('hidden');
   const ocr = await photoOCR(t => { $('#ocr-status').textContent = t; }, {resume:false});
@@ -1023,6 +1039,7 @@ function wire(){
   $('#form-book').onsubmit = saveForm;
   $('#btn-back').onclick = closeForm;
   $('#btn-ocr').onclick = formOCR;
+  $('#btn-photo').onclick = photoFromMain;
   $('#btn-cancel').onclick = closeForm;
   $('#btn-blank').onclick = () => openForm({location:seriesLocation(), genre:seriesGenre()}, {source:'manual', isNew:true});
 
