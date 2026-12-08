@@ -10,7 +10,7 @@
  */
 'use strict';
 /* Номер версии. При выпуске поднять здесь, в version.json, в index.html (app.js?v=) и в sw.js (CACHE). */
-const APP_VERSION = 7;
+const APP_VERSION = 8;
 
 /* ───────────────────────── справочники ───────────────────────── */
 const GENRES = ['Художественная литература','Фантастика','История','Бизнес и саморазвитие',
@@ -166,6 +166,22 @@ const SOURCES = [['Open Library', fromOpenLibrary], ['Google Books', fromGoogle]
  * Поэтому опрашиваются все источники, и если они называют разные книги — выбирает человек. */
 const CACHE_PREFIX = 'isbn3:';
 const sameTitle = (a, b) => normText(a) === normText(b);
+/* Одна книга у разных каталогов пишется по-разному: «Transhumanism Inc.» и «TRANSHUMANISM INC.
+ * (Трансгуманизм Inc.)». Считаем одной, если одно название начинается с другого и хвост короткий
+ * (до 3 слов). Длинный хвост — это уже сборник («Омон Ра. Жизнь насекомых. Затворник…»), не склеиваем. */
+function sameBook(a, b){
+  const x = normText(a), y = normText(b);
+  if(x === y) return true;
+  const [s, l] = x.length <= y.length ? [x, y] : [y, x];
+  if(s.length < 4 || !l.startsWith(s + ' ')) return false;
+  return l.slice(s.length).trim().split(' ').length <= 3;
+}
+const hasCyr = s => /[а-яё]/i.test(s || '');
+function mergeInto(x, c){
+  for(const f of ['subtitle','publisher','year','pages','cover_url']) if(!x[f] && c[f]) x[f] = c[f];
+  if(c.authors && (!x.authors || (!hasCyr(x.authors) && hasCyr(c.authors)))) x.authors = c.authors;
+  if(!c.suspect) x.suspect = false;
+}
 /** → {data|null, candidates:[...], tried:[{src, st, why}]} */
 async function lookupISBN(isbn13){
   const cacheKey = CACHE_PREFIX + isbn13;
@@ -178,7 +194,8 @@ async function lookupISBN(isbn13){
     tried.push({src:name, st:r.st, why:r.why});
     if(r.st === 'found') for(const c of r.list){
       c.isbn13 = isbn13;
-      if(!cands.some(x => sameTitle(x.title, c.title))) cands.push(c);
+      const same = cands.find(x => sameBook(x.title, c.title));
+      if(same) mergeInto(same, c); else cands.push(c);
     }
   }
   if(cands.some(c => !c.suspect)) for(let i = cands.length - 1; i >= 0; i--) if(cands[i].suspect) cands.splice(i, 1);
@@ -646,7 +663,7 @@ async function retryPending({silent=false}={}){
       else { still++; continue; }
     } else {
       if(!cands.length && unav) continue;                 // источник молчит — решать не по чему
-      if(cands.length === 1 && !doubtful && sameTitle(cands[0].title, b.title)){
+      if(cands.length === 1 && !doubtful && sameBook(cands[0].title, b.title)){
         b.isbn_checked = 2; ok++; await putBook(b); continue;
       }
       // что приложение записало само (кэш v1/v2 — 'isbn:', v3 — 'isbn2:'); не совпало с записью — правили руками
