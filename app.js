@@ -9,8 +9,10 @@
  *  — все данные лежат в IndexedDB на телефоне и никуда сами не уходят.
  */
 'use strict';
-/* Номер версии. При выпуске поднять здесь, в version.json, в index.html (app.js?v=) и в sw.js (CACHE). */
-const APP_VERSION = 8;
+import * as OCR from './ocr.js?v=9';
+/* Номер версии. При выпуске поднять здесь (и в импорте ocr.js?v= выше), в version.json,
+ * в index.html (app.js?v=) и в sw.js (CACHE). */
+const APP_VERSION = 9;
 
 /* ───────────────────────── справочники ───────────────────────── */
 const GENRES = ['Художественная литература','Фантастика','История','Бизнес и саморазвитие',
@@ -346,29 +348,11 @@ async function processCode(raw, {fromCamera, force=false}){
     if(candidates.length && candidates.every(c => c.suspect)){
       flash('dup');
       waitingChoice = true;
-      const c = candidates[0];
-      showLast(`<b>Нашлось только у Google:</b> ${esc(c.title)}${c.authors ? ' — ' + esc(c.authors) : ''}. Это она?`,
-        `Запись электронной площадки (${c.publisher}) — там часто чужие книги с тем же ISBN. ` + why, [
-        ['Да, это она', async () => { const b = await saveFound(Object.assign({}, c, {picked: 1}));
-            addSeries({isbn, uid:b.uid, title:b.title, state:'saved'}); doneChoice('✓ Сохранено: ' + b.title); }],
-        ['Допишу потом', async () => { const b = await savePending(isbn);
-            addSeries({isbn, uid:b.uid, title:displayTitle(b), state:'pending'}); doneChoice('Сохранено в «допишу потом»'); }],
-        ['Вписать сейчас', () => { waitingChoice = false; openForm({isbn13:isbn, location:seriesLocation(), genre:seriesGenre()}, {source:'manual', isNew:true, why}); }],
-        ['Пропустить', () => { addSeries({isbn, title:'ISBN ' + fmtISBN(isbn), state:'skipped'}); doneChoice('Пропущено'); }],
-      ]);
+      showSuspect(isbn, candidates[0], why);
     } else if(candidates.length > 1){
       flash('dup');
       waitingChoice = true;
-      const label = c => c.title.slice(0, 48) + (c.year ? ', ' + c.year : '');
-      showLast(`<b>Под ISBN ${fmtISBN(isbn)} в каталогах разные книги</b> — нажмите ту, что в руках:`,
-        'Издательства иногда дают один номер разным книгам и сборникам. ' + why, [
-        ...candidates.slice(0, 4).map(c => [label(c), async () => {
-          const others = candidates.filter(x => x !== c).map(x => '«' + x.title + '»').join(', ');
-          const b = await saveFound(Object.assign({}, c, {picked: 1, notes: '[под этим ISBN в каталогах также: ' + others + ']'}));
-          addSeries({isbn, uid:b.uid, title:b.title, state:'saved'}); doneChoice('✓ Сохранено: ' + b.title); }]),
-        ['Вписать сейчас', () => { waitingChoice = false; openForm({isbn13:isbn, location:seriesLocation(), genre:seriesGenre()}, {source:'manual', isNew:true, why}); }],
-        ['Пропустить', () => { addSeries({isbn, title:'ISBN ' + fmtISBN(isbn), state:'skipped'}); doneChoice('Пропущено'); }],
-      ]);
+      showChoice(isbn, candidates, why);
     } else if(data){
       flash('ok');
       if(autoMode()){
@@ -394,13 +378,16 @@ async function processCode(raw, {fromCamera, force=false}){
         const b = await savePending(isbn);
         const s = addSeries({isbn, uid:b.uid, title:displayTitle(b), state:'pending'});
         showLast(`<b>Не найдено — сохранено в «допишу потом»:</b> ${fmtISBN(isbn)}`, why + '. ' + note,
-          [['Вписать сейчас', () => openForm(b, {source:'manual'})], ['Отменить', () => undoSeries(s)]]);
+          [['📷 По обложке', () => formFromPhoto(b, {source:'manual'})],
+           ['Вписать сейчас', () => openForm(b, {source:'manual'})], ['Отменить', () => undoSeries(s)]]);
       } else {
         waitingChoice = true;
+        const blank = () => ({isbn13:isbn, location:seriesLocation(), genre:seriesGenre()});
         showLast(`<b>Не найдено:</b> ${fmtISBN(isbn)}`, why + '. ' + note, [
+          ['📷 По обложке', () => { waitingChoice = false; formFromPhoto(blank(), {source:'manual', isNew:true, why}); }],
           ['Допишу потом', async () => { const b = await savePending(isbn);
               addSeries({isbn, uid:b.uid, title:displayTitle(b), state:'pending'}); doneChoice('Сохранено в «допишу потом»'); }],
-          ['Вписать сейчас', () => { waitingChoice = false; openForm({isbn13:isbn, location:seriesLocation(), genre:seriesGenre()}, {source:'manual', isNew:true, why}); }],
+          ['Вписать сейчас', () => { waitingChoice = false; openForm(blank(), {source:'manual', isNew:true, why}); }],
           ['Пропустить', () => { addSeries({isbn, title:'ISBN ' + fmtISBN(isbn), state:'skipped'}); doneChoice('Пропущено'); }],
         ]);
       }
@@ -423,15 +410,109 @@ function showLast(html, why, actions){
   $('#last-text').innerHTML = html;
   $('#last-why').textContent = why || '';
   const acts = $('#last-acts'); acts.innerHTML = '';
-  for(const [label, fn] of actions){
+  for(const [label, fn, cls] of actions){
     const b = document.createElement('button');
-    b.className = 'btn btn-sm ' + (label === 'Отменить' || label === 'Пропустить' ? 'btn-ghost' : 'btn-primary');
+    b.className = 'btn btn-sm ' + (cls || (label === 'Отменить' || label === 'Пропустить' ? 'btn-ghost' : 'btn-primary'));
     b.textContent = label;
     b.onclick = fn;
     acts.appendChild(b);
   }
 }
 function hideLastSoon(){ lastTimer = setTimeout(() => $('#last').classList.add('hidden'), 6000); }
+
+/* ───────────────────────── снимок обложки ─────────────────────────
+ * Распознанный текст — только подсказка: подсвечивает вариант или заполняет поля формы,
+ * а выбирает и сохраняет человек. Ничего не сохраняется по снимку само. */
+let photoProvider = null;     // автотест подставляет сюда снимок вместо камеры
+
+/** Камера телефона (обычная, с автофокусом и полным разрешением) → Promise<File|null>.
+ *  Вызывать синхронно из нажатия кнопки: иначе браузер не откроет камеру. */
+function takePhoto(){
+  if(photoProvider) return Promise.resolve(photoProvider());
+  return new Promise(res => {
+    const inp = $('#photo-input'); inp.value = '';
+    let settled = false;
+    const done = f => { if(settled) return; settled = true;
+      inp.onchange = inp.oncancel = null; window.removeEventListener('focus', onFocus); res(f); };
+    // запасной путь для браузеров без события cancel: вернулись без снимка
+    const onFocus = () => setTimeout(() => { if(!inp.files.length) done(null); }, 2500);
+    inp.onchange = () => done(inp.files[0] || null);
+    inp.oncancel = () => done(null);
+    window.addEventListener('focus', onFocus);
+    inp.click();
+  });
+}
+/** Снять и распознать; ход — в status(text). → ocr | null. Камеру сканера на время снимка выключает. */
+async function photoOCR(status, {resume}){
+  const wasOn = cameraOn();
+  if(wasOn) stopCamera();               // камера телефона одна: сканер её отпускает
+  const file = await takePhoto();
+  try {
+    if(!file){ status('Снимок не сделан.'); return null; }
+    status('Распознаю текст…');
+    return await OCR.recognize(file, m => {
+      const p = Math.round((m.progress || 0) * 100);
+      if(m.status === 'recognizing text') status(`Распознаю текст (проход ${m.pass} из ${m.passes})… ${p}%`);
+      else if(/load|init/i.test(m.status || '')) status('Загружаю распознаватель (первый раз ≈7 МБ, потом из памяти)… ' + p + '%');
+    });
+  } catch(e){
+    status('Не распознано: ' + e.message);
+    return null;
+  } finally {
+    if(wasOn && resume && currentView === 'scan' && $('#form-book').classList.contains('hidden')) await startSeries();
+  }
+}
+const ocrSnippet = ocr => ocr.text.replace(/\n/g, ' / ').slice(0, 140);
+function checkByPhoto(redraw){
+  photoOCR(t => { $('#last-why').textContent = t; }, {resume:true}).then(ocr => { if(ocr) redraw(ocr); });
+}
+const blankFor = isbn => ({isbn13:isbn, location:seriesLocation(), genre:seriesGenre()});
+
+/** «Нашлось только у Google … Это она?» — со сверкой по снимку. */
+function showSuspect(isbn, c, why, ocr=null){
+  const m = ocr ? OCR.matchCandidates(ocr, [c]) : null, sc = m && m.scores[0];
+  const yes = m && m.best === 0;
+  let note = `Запись электронной площадки (${c.publisher}) — там часто чужие книги с тем же ISBN. ` + why;
+  if(m) note = !ocr.lines.length ? 'На снимке не прочитался текст — снимите ближе, ровно, при хорошем свете.'
+    : yes ? `Название на снимке есть (${sc.t} из ${sc.tn} слов) — похоже, это она. Проверьте и нажмите «Да, это она».`
+    : `Слов названия на снимке почти нет (${sc.t} из ${sc.tn}) — вероятно, это чужая книга. «Вписать сейчас» заполнит форму по снимку. Распознано: «${ocrSnippet(ocr)}»`;
+  showLast(`<b>Нашлось только у Google:</b> ${esc(c.title)}${c.authors ? ' — ' + esc(c.authors) : ''}. Это она?`, note, [
+    [(yes ? '★ ' : '') + 'Да, это она', async () => { const b = await saveFound(Object.assign({}, c, {picked: 1}));
+        addSeries({isbn, uid:b.uid, title:b.title, state:'saved'}); doneChoice('✓ Сохранено: ' + b.title); },
+      m && !yes ? 'btn-ghost' : (yes ? 'btn-primary btn-match' : undefined)],
+    ['📷 ' + (ocr ? 'Переснять' : 'Сверить с обложкой'), () => checkByPhoto(o => showSuspect(isbn, c, why, o)), 'btn-ghost'],
+    ['Допишу потом', async () => { const b = await savePending(isbn);
+        addSeries({isbn, uid:b.uid, title:displayTitle(b), state:'pending'}); doneChoice('Сохранено в «допишу потом»'); }, m ? 'btn-ghost' : undefined],
+    ['Вписать сейчас', () => { waitingChoice = false; openForm(blankFor(isbn), {source:'manual', isNew:true, why, ocr}); }],
+    ['Пропустить', () => { addSeries({isbn, title:'ISBN ' + fmtISBN(isbn), state:'skipped'}); doneChoice('Пропущено'); }],
+  ]);
+}
+
+/** «Под ISBN … разные книги — нажмите ту, что в руках» — со сверкой по снимку. */
+function showChoice(isbn, candidates, why, ocr=null){
+  const m = ocr ? OCR.matchCandidates(ocr, candidates) : null;
+  let idx = candidates.map((_, i) => i);
+  if(m) idx.sort((i, j) => m.scores[j].score - m.scores[i].score);
+  idx = idx.slice(0, 4);
+  const label = i => { const c = candidates[i];
+    return (m && m.best === i ? '★ ' : '') + c.title.slice(0, 48) + (c.year ? ', ' + c.year : '')
+      + (m ? ` · на снимке ${m.scores[i].t} из ${m.scores[i].tn}` : ''); };
+  const pick = c => async () => {
+    const others = candidates.filter(x => x !== c).map(x => '«' + x.title + '»').join(', ');
+    const b = await saveFound(Object.assign({}, c, {picked: 1, notes: '[под этим ISBN в каталогах также: ' + others + ']'}));
+    addSeries({isbn, uid:b.uid, title:b.title, state:'saved'}); doneChoice('✓ Сохранено: ' + b.title); };
+  let note = 'Издательства иногда дают один номер разным книгам и сборникам. ' + why;
+  if(m) note = !ocr.lines.length ? 'На снимке не прочитался текст — снимите ближе, ровно, при хорошем свете.'
+    : m.best >= 0 ? `На снимке нашлось название «${candidates[m.best].title}» (★) — проверьте и нажмите его.`
+    : idx.every(i => !m.scores[i].t) ? `На снимке нет слов ни одного из названий — возможно, в руках другая книга или сборник. «Вписать сейчас» заполнит форму по снимку. Распознано: «${ocrSnippet(ocr)}»`
+    : `Однозначно выбрать по снимку не получилось — совпадения у нескольких вариантов. Распознано: «${ocrSnippet(ocr)}»`;
+  showLast(`<b>Под ISBN ${fmtISBN(isbn)} в каталогах разные книги</b> — нажмите ту, что в руках:`, note, [
+    ...idx.map(i => [label(i), pick(candidates[i]), m ? (m.best === i ? 'btn-primary btn-match' : 'btn-ghost') : undefined]),
+    ['📷 ' + (ocr ? 'Переснять' : 'Сверить с обложкой'), () => checkByPhoto(o => showChoice(isbn, candidates, why, o)), 'btn-ghost'],
+    ['Вписать сейчас', () => { waitingChoice = false; openForm(blankFor(isbn), {source:'manual', isNew:true, why, ocr}); }, m && m.best >= 0 ? 'btn-ghost' : undefined],
+    ['Пропустить', () => { addSeries({isbn, title:'ISBN ' + fmtISBN(isbn), state:'skipped'}); doneChoice('Пропущено'); }],
+  ]);
+}
 
 function addSeries(entry){
   series.unshift(entry);
@@ -485,7 +566,89 @@ function endSeries(){
 /* ───────────────────────── карточка книги ───────────────────────── */
 let editingUid = null, formIsNew = false, resumeCamera = false, returnTo = 'scan';
 
-function openForm(data, {source, isNew=false, dup, why}={}){
+const SRC_LABELS = {google_books:'данные: Google Books', openlibrary:'данные: Open Library',
+  cover_ocr:'данные: по снимку обложки — проверьте', ocr_openlibrary:'данные: Open Library по названию с обложки',
+  ocr_google:'данные: Google Books по названию с обложки'};
+const OCR_SRC = /^(cover_ocr|ocr_)/;
+function setBadge(source){
+  const badge = $('#src-badge');
+  badge.textContent = SRC_LABELS[source] || 'ввод вручную';
+  badge.className = 'badge ' + (SRC_LABELS[source] ? 'auto' : 'manual');
+  badge.dataset.src = SRC_LABELS[source] ? source : 'manual';
+}
+
+/* Форма + снимок: открыть форму и сразу камеру (в одном нажатии — иначе браузер камеру не откроет). */
+function formFromPhoto(data, opts){ openForm(data, opts); formOCR(); }
+async function formOCR(){
+  resetOCRBox(); $('#ocr-box').classList.remove('hidden');
+  const ocr = await photoOCR(t => { $('#ocr-status').textContent = t; }, {resume:false});
+  if(ocr) await applyOCRToForm(ocr);
+}
+let formOcr = null;           // снимок, распознанный для открытой формы
+function resetOCRBox(){
+  formOcr = null;
+  $('#ocr-box').classList.add('hidden');
+  $('#ocr-status').textContent = ''; $('#ocr-guess').innerHTML = ''; $('#ocr-results').innerHTML = '';
+  $('#ocr-lines').innerHTML = ''; $('#ocr-lines-wrap').classList.add('hidden');
+}
+/** Подставляет в ПУСТЫЕ поля догадку «название / автор», показывает все строки и ищет по названию. */
+async function applyOCRToForm(ocr){
+  const f = $('#form-book'), st = t => { $('#ocr-status').textContent = t; };
+  formOcr = ocr;
+  $('#ocr-box').classList.remove('hidden');
+  if(!ocr.lines.length){ st('Текст на снимке не прочитался — снимите ближе, ровно, при хорошем свете, без бликов.'); return; }
+  const g = OCR.guessTitleAuthor(ocr), filled = [];
+  if(g.title && !f.elements.title.value.trim()){ f.elements.title.value = g.title; filled.push('название'); }
+  if(g.author && !f.elements.authors.value.trim()){ f.elements.authors.value = g.author; filled.push('автора'); }
+  if(filled.length) setBadge('cover_ocr');
+  st((filled.length ? 'По снимку подставлено ' + filled.join(' и ') + ' — проверьте и поправьте. '
+                    : 'Поля уже заполнены — по снимку ничего не менял. ') +
+     `Распознано строк: ${ocr.lines.length} за ${(ocr.ms / 1000).toFixed(1)} с.`);
+  $('#ocr-guess').innerHTML = !filled.length && (g.title || g.author)
+    ? `<p class="why">Похоже: «${esc(g.title)}»${g.author ? ' — ' + esc(g.author) : ''}</p>
+       <button type="button" class="btn btn-ghost btn-sm" id="ocr-apply">Подставить это</button>` : '';
+  const ap = $('#ocr-apply');
+  if(ap) ap.onclick = () => { if(g.title) f.elements.title.value = g.title; if(g.author) f.elements.authors.value = g.author;
+    setBadge('cover_ocr'); $('#ocr-guess').innerHTML = ''; searchForForm(); };
+  $('#ocr-lines').innerHTML = ocr.lines.map((l, i) =>
+    `<li><span>${esc(l.text)}</span><button type="button" data-i="${i}" data-to="title">в название</button>` +
+    `<button type="button" data-i="${i}" data-to="authors">в автора</button></li>`).join('');
+  $('#ocr-lines').onclick = e => {
+    const b = e.target.closest('button[data-to]'); if(!b) return;
+    f.elements[b.dataset.to].value = ocr.lines[+b.dataset.i].text;
+    if(badgeSrc() === 'manual') setBadge('cover_ocr');
+  };
+  $('#ocr-lines-wrap').classList.remove('hidden');
+  await searchForForm();
+}
+const badgeSrc = () => $('#src-badge').dataset.src || 'manual';
+/** Поиск по названию и автору из формы. Подставляет только по нажатию. */
+async function searchForForm(){
+  const f = $('#form-book'), box = $('#ocr-results');
+  const t = f.elements.title.value.trim(), a = f.elements.authors.value.trim();
+  if(!t && !a){ box.innerHTML = ''; return; }
+  box.innerHTML = '<p class="why">Ищу по названию и автору…</p>';
+  const {results, tried} = await OCR.searchBook({title: t, author: a, ocr: formOcr, gKey: gKey()});
+  const tr = [...new Set(tried.map(x => x.src))].map(src => { const xs = tried.filter(x => x.src === src);
+    return src + ': ' + (xs.some(x => x.st !== 'unavailable') ? 'спрошен' : 'недоступен'); }).join(' · ') || 'мало данных для поиска';
+  const again = '<button type="button" class="btn btn-ghost btn-sm" id="ocr-again">Искать снова по полям формы</button>';
+  box.innerHTML = !results.length
+    ? `<p class="why">В каталогах книги с этими словами не нашлось (${tr}). Поправьте название и автора и поищите снова — или сохраните как есть.</p>` + again
+    : `<p class="why">В каталогах нашлось (${tr}). Нажмите совпадающую — подставятся название и автор. Год и издательство берите с оборота титула: поиск идёт по произведению, не по изданию.</p>` +
+      results.map((r, i) => `<button type="button" class="btn btn-ghost btn-sm ocr-hit" data-i="${i}">${esc(r.title)}${r.authors ? ' — ' + esc(r.authors) : ''} <small>(${r.src === 'ocr_google' ? 'Google' : 'Open Library'})</small></button>`).join('') + again;
+  box.onclick = e => {
+    if(e.target.closest('#ocr-again')){ searchForForm(); return; }
+    const b = e.target.closest('.ocr-hit'); if(!b) return;
+    const r = results[+b.dataset.i];
+    // латинская запись каталога («Chernovik») не заменяет кириллицу со снимка
+    if(!(hasCyr(f.elements.title.value) && !hasCyr(r.title))) f.elements.title.value = r.title;
+    if(r.authors && !(hasCyr(f.elements.authors.value) && !hasCyr(r.authors))) f.elements.authors.value = r.authors;
+    setBadge(r.src);
+    box.querySelectorAll('.ocr-hit').forEach(x => x.classList.toggle('btn-match', x === b));
+  };
+}
+
+function openForm(data, {source, isNew=false, dup, why, ocr}={}){
   resumeCamera = cameraOn();
   if(resumeCamera) stopCamera();
   returnTo = currentView;
@@ -505,11 +668,8 @@ function openForm(data, {source, isNew=false, dup, why}={}){
   if(!f.elements.status.value) f.elements.status.value = 'Не начата';
   if(!f.elements.copies.value) f.elements.copies.value = 1;
 
-  const labels = {google_books:'данные: Google Books', openlibrary:'данные: Open Library'};
-  const badge = $('#src-badge');
-  badge.textContent = labels[source] || 'ввод вручную';
-  badge.className = 'badge ' + (labels[source] ? 'auto' : 'manual');
-  badge.dataset.src = labels[source] ? source : 'manual';
+  setBadge(source);
+  resetOCRBox();
 
   const cov = $('#cover');
   if(data && data.cover_url){ cov.src = data.cover_url; cov.classList.remove('hidden'); }
@@ -520,7 +680,8 @@ function openForm(data, {source, isNew=false, dup, why}={}){
   $('#form-why').textContent = why || '';
 
   window.scrollTo({top:0, behavior:'smooth'});
-  if(!f.elements.title.value) setTimeout(() => f.elements.title.focus(), 300);
+  if(ocr) applyOCRToForm(ocr);           // снимок уже сделан в карточке выбора
+  else if(!f.elements.title.value) setTimeout(() => f.elements.title.focus(), 300);
 }
 async function closeForm(){
   $('#form-book').classList.add('hidden');
@@ -563,6 +724,7 @@ async function saveForm(e){
     pending: 0, picked: 1,                 // сохранено человеком через форму — перепроверка не трогает
     updated_at: nowISO(), exported: 0,
   });
+  if(OCR_SRC.test(badgeSrc())) book.meta_source = badgeSrc();   // откуда взяты название и автор
   book.needs_review = (!book.authors || !book.genre) ? 1 : 0;
   await putBook(book);
   // обновить строку серии, если книга оттуда
@@ -860,6 +1022,7 @@ function wire(){
   };
   $('#form-book').onsubmit = saveForm;
   $('#btn-back').onclick = closeForm;
+  $('#btn-ocr').onclick = formOCR;
   $('#btn-cancel').onclick = closeForm;
   $('#btn-blank').onclick = () => openForm({location:seriesLocation(), genre:seriesGenre()}, {source:'manual', isNew:true});
 
@@ -939,4 +1102,5 @@ async function checkUpdate(){
 }
 document.addEventListener('DOMContentLoaded', wire);
 // крючок для автотестов: прогнать код «как будто с камеры» без камеры
-window.__libTest = {processCode, allBooks, wipeBooks, putBook, retryPending, lookupISBN, fromGoogle};
+window.__libTest = {processCode, allBooks, wipeBooks, putBook, retryPending, lookupISBN, fromGoogle,
+  OCR, showChoice, showSuspect, setPhoto: fn => { photoProvider = fn; }};

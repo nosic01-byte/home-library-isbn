@@ -85,6 +85,18 @@
       </div>
     </div>
 
+    <!-- распознавание обложки / титульного листа: подсказка, сохраняет человек -->
+    <button class="btn btn-ghost btn-wide" type="button" id="btn-ocr">📷 Распознать обложку или титульный лист</button>
+    <div id="ocr-box" class="ocr-box hidden">
+      <p id="ocr-status" class="why"></p>
+      <div id="ocr-guess"></div>
+      <div id="ocr-results"></div>
+      <details id="ocr-lines-wrap" class="hidden">
+        <summary>Все распознанные строки — нажмите, чтобы подставить</summary>
+        <ul id="ocr-lines" class="ocr-lines"></ul>
+      </details>
+    </div>
+
     <label>Название<span class="req">*</span>
       <input name="title" required>
     </label>
@@ -184,7 +196,8 @@
 </section>
 
 <div id="toast" class="toast hidden"></div>
+<input type="file" id="photo-input" accept="image/*" capture="environment" hidden>
 
-<script src="app.js?v=8" type="module"></script>
+<script src="app.js?v=9" type="module"></script>
 </body>
 </html>

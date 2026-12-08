@@ -139,3 +139,13 @@ details summary{cursor:pointer;color:var(--muted);font-size:14px;padding:6px 0}
   background:#fef3c7;color:#78350f;border-radius:10px;padding:8px 8px 8px 12px;font-size:14px}
 .tag-review{background:#fee !important;color:#b42318}
 .list li.is-pending .t{color:var(--warn)}
+
+/* v9: снимок обложки */
+.btn-match{outline:3px solid #2e9d5b;outline-offset:1px}
+#btn-ocr{margin:10px 0 4px}
+.ocr-box{border:1px dashed var(--line);border-radius:10px;padding:8px 10px;margin:6px 0 10px}
+.ocr-box .btn{margin:4px 4px 0 0;text-align:left}
+.ocr-lines{list-style:none;padding:0;margin:6px 0 0;font-size:13px}
+.ocr-lines li{display:flex;gap:6px;align-items:center;padding:4px 0;border-bottom:1px solid var(--line)}
+.ocr-lines li span{flex:1}
+.ocr-lines button{font-size:12px;padding:4px 7px;border:1px solid var(--line);border-radius:7px;background:var(--card);color:var(--ink)}
