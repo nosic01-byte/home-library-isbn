@@ -130,7 +130,7 @@ async function googleQuery(q, key){
 }
 const gData = v => ({title:v.title, subtitle:v.subtitle||'', authors:(v.authors||[]).join(', '),
   publisher:v.publisher||'', year:yearOf(v.publishedDate), pages:v.pageCount||null,
-  cover_url:((v.imageLinks||{}).thumbnail||'').replace(/^http:/,'https:'), meta_source:'google_books', isbn_checked:1});
+  cover_url:((v.imageLinks||{}).thumbnail||'').replace(/^http:/,'https:'), meta_source:'google_books', isbn_checked:2});
 async function fromGoogle(isbn13, keyOverride){
   const key = keyOverride !== undefined ? keyOverride : gKey();
   let foreign = 0;
@@ -151,7 +151,7 @@ async function fromOpenLibrary(isbn13){
   if(!v || !v.title) return {st:'not_found'};
   return {st:'found', data:{title:v.title, subtitle:v.subtitle||'', authors:(v.authors||[]).map(a=>a.name).join(', '),
     publisher:(v.publishers||[]).map(p=>p.name).join(', '), year:yearOf(v.publish_date),
-    pages:v.number_of_pages||null, cover_url:(v.cover||{}).medium||'', meta_source:'openlibrary', isbn_checked:1}, get list(){ return [this.data]; }};
+    pages:v.number_of_pages||null, cover_url:(v.cover||{}).medium||'', meta_source:'openlibrary', isbn_checked:2}, get list(){ return [this.data]; }};
 }
 const SOURCES = [['Google Books', fromGoogle], ['Open Library', fromOpenLibrary]];
 
@@ -327,7 +327,7 @@ async function processCode(raw, {fromCamera, force=false}){
         'Издательства иногда дают один номер разным книгам и сборникам. ' + why, [
         ...candidates.slice(0, 4).map(c => [label(c), async () => {
           const others = candidates.filter(x => x !== c).map(x => '«' + x.title + '»').join(', ');
-          const b = await saveFound(Object.assign({}, c, {notes: '[под этим ISBN в каталогах также: ' + others + ']'}));
+          const b = await saveFound(Object.assign({}, c, {picked: 1, notes: '[под этим ISBN в каталогах также: ' + others + ']'}));
           addSeries({isbn, uid:b.uid, title:b.title, state:'saved'}); doneChoice('✓ Сохранено: ' + b.title); }]),
         ['Вписать сейчас', () => { waitingChoice = false; openForm({isbn13:isbn, location:seriesLocation(), genre:seriesGenre()}, {source:'manual', isNew:true, why}); }],
         ['Пропустить', () => { addSeries({isbn, title:'ISBN ' + fmtISBN(isbn), state:'skipped'}); doneChoice('Пропущено'); }],
@@ -509,7 +509,7 @@ async function saveForm(e){
     const same = await findByTitle(title);
     if(same && !confirm(`Книга «${same.title}» уже есть в каталоге. Сохранить ещё одну запись?`)) return;
   }
-  const base = rec || newBook({meta_source: $('#src-badge').dataset.src || 'manual', isbn_checked: 1});
+  const base = rec || newBook({meta_source: $('#src-badge').dataset.src || 'manual', isbn_checked: 2});
   const book = Object.assign(base, {
     isbn13: isbn13 || null,
     title, title_norm: normText(title),
@@ -523,7 +523,7 @@ async function saveForm(e){
     copies: fd.copies ? +fd.copies : 1,
     rating: fd.rating ? +fd.rating : null,
     notes: (fd.notes||'').trim(),
-    pending: 0,
+    pending: 0, picked: 1,                 // сохранено человеком через форму — перепроверка не трогает
     updated_at: nowISO(), exported: 0,
   });
   book.needs_review = (!book.authors || !book.genre) ? 1 : 0;
@@ -582,7 +582,8 @@ async function renderList(){
 const esc = s => String(s==null?'':s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
 /* Книги, записанные v1/v2 по ответу Google без сверки ISBN: Google мог подсунуть чужую книгу. */
-const needsRecheck = b => b.meta_source === 'google_books' && !b.isbn_checked && b.isbn13;
+/* isbn_checked: нет — v1/v2 (первая книга Google); 1 — v3 (сверен ISBN, но только Google); 2 — опрошены все источники. */
+const needsRecheck = b => b.meta_source === 'google_books' && (b.isbn_checked || 0) < 2 && !b.picked && b.isbn13;
 const BOOK_FIELDS = ['title','subtitle','authors','publisher','year','pages'];
 function wrongNote(b){
   return `[по ISBN ${b.isbn13} Google ошибочно дал: «${b.title}»${b.authors ? ' — ' + b.authors : ''}${b.year ? ', ' + b.year : ''}]`;
@@ -591,7 +592,7 @@ function addNote(b, note){ b.notes = ((b.notes || '') + (b.notes ? ' ' : '') + n
 function applyData(b, data){
   Object.assign(b, {title:data.title, title_norm:normText(data.title), subtitle:data.subtitle||'',
     authors:data.authors||'', publisher:data.publisher||'', year:data.year||null, pages:data.pages||null,
-    meta_source:data.meta_source, isbn_checked:1, pending:0});
+    meta_source:data.meta_source, isbn_checked:2, pending:0});
 }
 
 /** «Найти данные снова»: ищет «допишу потом» и перепроверяет книги от Google по ISBN.
@@ -619,23 +620,23 @@ async function retryPending({silent=false}={}){
       else { still++; continue; }
     } else {
       if(!cands.length && unav) continue;                 // источник молчит — решать не по чему
-      if(cands.some(c => sameTitle(c.title, b.title))){
-        b.isbn_checked = 1; ok++; localStorage.removeItem('isbn:' + b.isbn13); await putBook(b); continue;
+      if(cands.length === 1 && sameTitle(cands[0].title, b.title)){
+        b.isbn_checked = 2; ok++; await putBook(b); continue;
       }
-      const oldRaw = localStorage.getItem('isbn:' + b.isbn13);
-      let old = null; try { old = oldRaw && JSON.parse(oldRaw); } catch(_){}
+      // что приложение записало само (кэш v1/v2 — 'isbn:', v3 — 'isbn2:'); не совпало с записью — правили руками
+      let old = null;
+      for(const k of ['isbn:', 'isbn2:']) try { old = old || JSON.parse(localStorage.getItem(k + b.isbn13) || 'null'); } catch(_){}
       const untouched = old && sameTitle(old.title, b.title);        // не правили руками
       if(untouched && cands.length <= 1){
         addNote(b, wrongNote(b));
         if(cands.length){ applyData(b, cands[0]); }
-        else { BOOK_FIELDS.forEach(f => b[f] = f === 'year' || f === 'pages' ? null : ''); b.pending = 1; b.isbn_checked = 1; }
+        else { BOOK_FIELDS.forEach(f => b[f] = f === 'year' || f === 'pages' ? null : ''); b.pending = 1; b.isbn_checked = 2; }
         fixed++;
       } else {
         addNote(b, cands.length ? `[по ISBN ${b.isbn13} каталоги дают: ${variants(cands)} — сверьте с обложкой]`
                                 : `[по ISBN ${b.isbn13} Google эту книгу не подтвердил — сверьте с обложкой]`);
-        b.isbn_checked = 1; b.needs_review = 1; flagged++;
+        b.isbn_checked = 2; b.needs_review = 1; flagged++;
       }
-      localStorage.removeItem('isbn:' + b.isbn13);
     }
     b.title_norm = normText(b.title);
     if(!b.pending && !b.needs_review) b.needs_review = (!b.authors || !b.genre) ? 1 : 0;
