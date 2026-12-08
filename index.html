@@ -24,29 +24,64 @@
 
 <!-- ───────────────── СКАНЕР / ВВОД ───────────────── -->
 <section id="view-scan" class="view">
-  <div id="camera-box" class="camera-box hidden">
-    <video id="video" playsinline muted></video>
-    <div class="reticle"></div>
-    <button id="btn-stop" class="btn btn-ghost">Остановить камеру</button>
+
+  <div id="scan-area">
+    <!-- настройки серии: применяются к каждой книге, отсканированной подряд -->
+    <details class="series-opts" id="series-opts">
+      <summary>Настройки серии: <span id="series-summary"></span></summary>
+      <label>Куда ставлю книги этой серии<select id="s-location"></select></label>
+      <label>Жанр для серии <small>(можно оставить пустым)</small><select id="s-genre"></select></label>
+      <label class="check"><input type="checkbox" id="s-auto">
+        Сохранять сразу и сканировать дальше</label>
+      <p class="hint">Включено: найденная книга сохраняется сама, ненайденная — в «допишу потом»,
+        камера не останавливается. Выключено: после каждой книги спрашиваю, что делать.</p>
+    </details>
+
+    <div id="camera-box" class="camera-box hidden">
+      <video id="video" playsinline muted></video>
+      <div class="reticle"></div>
+      <div id="flash" class="flash"></div>
+    </div>
+
+    <!-- результат последнего скана -->
+    <div id="last" class="last hidden" aria-live="polite">
+      <div id="last-text"></div>
+      <div id="last-why" class="why"></div>
+      <div id="last-acts" class="last-acts"></div>
+    </div>
+
+    <button id="btn-scan" class="btn btn-primary btn-big">Сканировать</button>
+    <button id="btn-stop" class="btn btn-ghost btn-wide hidden">Закончить серию</button>
+    <p id="scan-hint" class="hint"></p>
+
+    <div id="series-box" class="hidden">
+      <div class="series-head">В этой серии: <b id="series-count"></b></div>
+      <ul id="series-list" class="list compact"></ul>
+    </div>
+
+    <div class="or">или введите ISBN вручную</div>
+    <form id="form-isbn" class="row" autocomplete="off">
+      <input id="isbn-input" type="text" inputmode="numeric" placeholder="978-5-04-162096-7" aria-label="ISBN">
+      <button class="btn btn-primary" type="submit">Найти</button>
+    </form>
+    <p id="isbn-msg" class="msg"></p>
+
+    <button id="btn-blank" class="btn btn-ghost btn-wide">Книга без ISBN — завести вручную</button>
   </div>
 
-  <button id="btn-scan" class="btn btn-primary btn-big">Наведи камеру на штрихкод</button>
-  <p id="scan-hint" class="hint"></p>
-
-  <div class="or">или введите ISBN вручную</div>
-  <form id="form-isbn" class="row" autocomplete="off">
-    <input id="isbn-input" type="text" inputmode="numeric" placeholder="978-5-04-162096-7" aria-label="ISBN">
-    <button class="btn btn-primary" type="submit">Найти</button>
-  </form>
-  <p id="isbn-msg" class="msg"></p>
-
-  <!-- карточка книги -->
+  <!-- карточка книги (открывается поверх сканера) -->
   <form id="form-book" class="card hidden" autocomplete="off">
+    <div class="form-bar">
+      <button class="btn btn-ghost btn-sm" type="button" id="btn-back">← Назад</button>
+      <button class="btn btn-primary btn-sm" type="submit">Сохранить</button>
+    </div>
+
     <div class="card-head">
       <img id="cover" alt="" class="cover hidden">
       <div class="card-head-text">
         <span id="src-badge" class="badge"></span>
         <p id="dup-warn" class="warn hidden"></p>
+        <p id="form-why" class="why"></p>
       </div>
     </div>
 
@@ -81,13 +116,11 @@
     </div>
     <label>Заметки<textarea name="notes" rows="2"></textarea></label>
 
-    <div class="row">
-      <button class="btn btn-primary" type="submit">Сохранить в каталог</button>
-      <button class="btn btn-ghost" type="button" id="btn-cancel">Отмена</button>
+    <div class="row" style="margin-top:14px">
+      <button class="btn btn-primary" type="submit" style="flex:1">Сохранить</button>
+      <button class="btn btn-ghost" type="button" id="btn-cancel">Назад</button>
     </div>
   </form>
-
-  <button id="btn-blank" class="btn btn-ghost btn-wide">Книга без ISBN — завести вручную</button>
 </section>
 
 <!-- ───────────────── КАТАЛОГ ───────────────── -->
@@ -96,29 +129,47 @@
   <div class="filters">
     <select id="f-genre"><option value="">все жанры</option></select>
     <select id="f-status"><option value="">любой статус</option></select>
-    <select id="f-sync"><option value="">все записи</option><option value="new">не выгруженные</option><option value="review">требуют проверки</option></select>
+    <select id="f-sync">
+      <option value="">все записи</option>
+      <option value="pending">допишу потом</option>
+      <option value="review">требуют проверки</option>
+      <option value="new">не выгруженные</option>
+    </select>
+  </div>
+  <div id="pending-bar" class="pending-bar hidden">
+    <span id="pending-text"></span>
+    <button id="btn-retry" class="btn btn-ghost btn-sm">Найти данные снова</button>
   </div>
   <p id="list-count" class="hint"></p>
   <ul id="list" class="list"></ul>
 </section>
 
-<!-- ───────────────── ВЫГРУЗКА ───────────────── -->
+<!-- ───────────────── ВЫГРУЗКА И НАСТРОЙКИ ───────────────── -->
 <section id="view-export" class="view hidden">
-  <p class="hint">Выгрузка отдаёт файл со всеми книгами. Передайте его на компьютер
-     (Telegram «Избранное», почта, провод) и запустите на ПК:<br>
-     <code>python pc/import_phone.py файл.json</code></p>
+  <h2 class="h2">Поиск книг по ISBN</h2>
+  <p class="hint">Без ключа Google Books работает только Open Library — она знает мало русских книг.
+    Ключ бесплатный (1000 книг в сутки) и хранится только в этом телефоне.</p>
+  <form id="form-key" class="row" autocomplete="off">
+    <input id="gkey" type="text" placeholder="ключ Google Books (AIza…)" autocapitalize="off" spellcheck="false">
+    <button class="btn btn-primary" type="submit">Сохранить</button>
+  </form>
+  <p id="key-msg" class="msg"></p>
+
+  <hr>
+  <h2 class="h2">Выгрузка на компьютер</h2>
+  <p class="hint">Файл со всеми книгами. Передайте его на компьютер
+     (Telegram «Избранное», почта, провод) и загрузите в базу на ПК.</p>
 
   <button id="btn-export-json" class="btn btn-primary btn-wide">Выгрузить JSON (для импорта в базу)</button>
   <button id="btn-export-csv" class="btn btn-ghost btn-wide">Выгрузить CSV (для Excel)</button>
   <button id="btn-share" class="btn btn-ghost btn-wide">Отправить файл…</button>
 
-  <hr>
   <p class="hint" id="sync-info"></p>
   <button id="btn-mark" class="btn btn-ghost btn-wide">Отметить всё как выгруженное</button>
 
   <hr>
   <p class="hint">Прямая отправка в базу на ПК (ПК и телефон в одной сети Wi-Fi,
-     на ПК запущен <code>pc/sync_server.py</code>):</p>
+     на ПК запущен сервер синхронизации):</p>
   <form id="form-sync" class="row" autocomplete="off">
     <input id="sync-url" type="url" placeholder="http://192.168.1.50:8765">
     <button class="btn btn-primary" type="submit">Отправить</button>

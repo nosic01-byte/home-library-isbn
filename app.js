@@ -1,8 +1,10 @@
 /* Моя библиотека — PWA-каталог с распознаванием ISBN.
  *
  * Принципы (повторяют серверную часть):
- *  — никаких тихих подстановок: если ISBN не найден в справочниках, книга
- *    заводится вручную и помечается needs_review;
+ *  — никаких тихих подстановок: «источник недоступен» и «книги нет» — разные
+ *    исходы, и пользователь видит, какой именно случился;
+ *  — сканирование идёт серией: камера не останавливается, найденные книги
+ *    сохраняются сами, ненайденные — в «допишу потом» (только ISBN);
  *  — у каждой книги есть uid (UUID), поэтому повторный импорт на ПК не плодит дубли;
  *  — все данные лежат в IndexedDB на телефоне и никуда сами не уходят.
  */
@@ -41,9 +43,13 @@ function normISBN(raw){
 }
 const isBookEAN = c => { const d=String(c||'').replace(/\D/g,''); return d.length===13 && (d.startsWith('978')||d.startsWith('979')) && ean13ok(d); };
 const normText = s => (s||'').toString().toLowerCase().replace(/ё/g,'е').replace(/[^0-9a-zа-я ]+/g,' ').replace(/\s+/g,' ').trim();
+const fmtISBN = i => i && i.length === 13 ? `${i.slice(0,3)}-${i.slice(3,4)}-${i.slice(4,8)}-${i.slice(8,12)}-${i.slice(12)}` : (i||'');
 const uuid = () => (crypto.randomUUID ? crypto.randomUUID()
   : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
       const r = Math.random()*16|0; return (c==='x'?r:(r&0x3|0x8)).toString(16); }));
+const nowISO = () => new Date().toISOString().slice(0,19);
+const deviceName = () => navigator.userAgent.includes('Android') ? 'Android'
+  : (/iPhone|iPad/.test(navigator.userAgent) ? 'iOS' : 'браузер');
 
 /* ───────────────────────── IndexedDB ───────────────────────── */
 const DB_NAME = 'home-library', DB_VER = 1, STORE = 'books';
@@ -82,234 +88,393 @@ const getBook   = uid => tx('readonly',  s => s.get(uid));
 const wipeBooks = () => tx('readwrite', s => s.clear());
 async function findByISBN(isbn13){
   if(!isbn13) return null;
-  const all = await allBooks();
-  return all.find(b => b.isbn13 === isbn13) || null;
+  return (await allBooks()).find(b => b.isbn13 === isbn13) || null;
 }
 async function findByTitle(title){
   const tn = normText(title); if(!tn) return null;
-  const all = await allBooks();
-  return all.find(b => b.title_norm === tn) || null;
+  return (await allBooks()).find(b => b.title_norm === tn) || null;
 }
+const displayTitle = b => b.title || `ISBN ${fmtISBN(b.isbn13)} — допишите данные`;
 
-/* ───────────────────────── поиск метаданных ───────────────────────── */
+/* ───────────────────────── поиск данных по ISBN ─────────────────────────
+ * Каждый источник отвечает одним из трёх: found / not_found / unavailable.
+ * «Недоступен» (лимит, нет ключа, нет сети) НЕ превращается в «книги нет». */
 const LOOKUP_TIMEOUT = 9000;
 async function getJSON(url){
   const ctl = new AbortController();
   const t = setTimeout(() => ctl.abort(), LOOKUP_TIMEOUT);
   try {
     const r = await fetch(url, {signal: ctl.signal});
-    if(!r.ok) return {__status: r.status};
-    return await r.json();
+    let body = null; try { body = await r.json(); } catch(_){}
+    return {status: r.status, body};
   } catch(e){
-    return {__error: e.name === 'AbortError' ? 'таймаут' : e.message};
+    return {status: 0, error: e.name === 'AbortError' ? 'нет ответа (таймаут)' : 'нет связи'};
   } finally { clearTimeout(t); }
 }
 const yearOf = s => { const m = /(1[5-9]\d\d|20\d\d)/.exec(String(s||'')); return m ? +m[1] : null; };
+const gKey = () => (localStorage.getItem('gbooks_key') || '').trim();
 
-async function fromGoogle(isbn13){
-  const key = localStorage.getItem('gbooks_key');
-  const d = await getJSON('https://www.googleapis.com/books/v1/volumes?q=isbn:' + isbn13 + (key ? '&key='+encodeURIComponent(key) : ''));
-  if(!d || d.__error || d.__status || !d.items || !d.items.length) return null;
-  const v = d.items[0].volumeInfo || {};
-  if(!v.title) return null;
-  return {title:v.title, subtitle:v.subtitle||'', authors:(v.authors||[]).join(', '),
+async function fromGoogle(isbn13, keyOverride){
+  const key = keyOverride !== undefined ? keyOverride : gKey();
+  const r = await getJSON('https://www.googleapis.com/books/v1/volumes?q=isbn:' + isbn13 + (key ? '&key=' + encodeURIComponent(key) : ''));
+  if(r.status === 0) return {st:'unavailable', why: r.error};
+  if(r.status === 429) return {st:'unavailable', why: key ? 'исчерпан суточный лимит ключа' : 'без ключа не отвечает (общий лимит)'};
+  if(r.status === 400) return {st:'unavailable', why: 'ключ неверный'};
+  if(r.status === 403) return {st:'unavailable', why: 'ключ отклонён: включите Books API для ключа'};
+  if(r.status !== 200 || !r.body) return {st:'unavailable', why: 'ошибка ' + r.status};
+  const items = r.body.items || [];
+  const v = items.length ? (items[0].volumeInfo || {}) : null;
+  if(!v || !v.title) return {st:'not_found'};
+  return {st:'found', data:{title:v.title, subtitle:v.subtitle||'', authors:(v.authors||[]).join(', '),
     publisher:v.publisher||'', year:yearOf(v.publishedDate), pages:v.pageCount||null,
-    cover_url:(v.imageLinks||{}).thumbnail||'', meta_source:'google_books'};
+    cover_url:((v.imageLinks||{}).thumbnail||'').replace(/^http:/,'https:'), meta_source:'google_books'}};
 }
 async function fromOpenLibrary(isbn13){
-  const d = await getJSON('https://openlibrary.org/api/books?format=json&jscmd=data&bibkeys=ISBN:' + isbn13);
-  if(!d || d.__error || d.__status) return null;
-  const v = d['ISBN:' + isbn13];
-  if(!v || !v.title) return null;
-  return {title:v.title, subtitle:v.subtitle||'', authors:(v.authors||[]).map(a=>a.name).join(', '),
+  const r = await getJSON('https://openlibrary.org/api/books?format=json&jscmd=data&bibkeys=ISBN:' + isbn13);
+  if(r.status === 0) return {st:'unavailable', why: r.error};
+  if(r.status !== 200 || !r.body) return {st:'unavailable', why: 'ошибка ' + r.status};
+  const v = r.body['ISBN:' + isbn13];
+  if(!v || !v.title) return {st:'not_found'};
+  return {st:'found', data:{title:v.title, subtitle:v.subtitle||'', authors:(v.authors||[]).map(a=>a.name).join(', '),
     publisher:(v.publishers||[]).map(p=>p.name).join(', '), year:yearOf(v.publish_date),
-    pages:v.number_of_pages||null, cover_url:(v.cover||{}).medium||'', meta_source:'openlibrary'};
+    pages:v.number_of_pages||null, cover_url:(v.cover||{}).medium||'', meta_source:'openlibrary'}};
 }
-/** Каскад. Возвращает данные книги или null — ничего не выдумывает. */
+const SOURCES = [['Google Books', fromGoogle], ['Open Library', fromOpenLibrary]];
+
+/** → {data|null, tried:[{src, st, why}]} */
 async function lookupISBN(isbn13){
   const cacheKey = 'isbn:' + isbn13;
   const hit = localStorage.getItem(cacheKey);
-  if(hit) try { return JSON.parse(hit); } catch(_){ localStorage.removeItem(cacheKey); }
-  for(const src of [fromGoogle, fromOpenLibrary]){
-    const d = await src(isbn13);
-    if(d){ d.isbn13 = isbn13; localStorage.setItem(cacheKey, JSON.stringify(d)); return d; }
+  if(hit) try { return {data: JSON.parse(hit), tried:[{src:'кэш', st:'found'}]}; } catch(_){ localStorage.removeItem(cacheKey); }
+  const tried = [];
+  for(const [name, fn] of SOURCES){
+    const r = await fn(isbn13);
+    tried.push({src:name, st:r.st, why:r.why});
+    if(r.st === 'found'){
+      r.data.isbn13 = isbn13;
+      localStorage.setItem(cacheKey, JSON.stringify(r.data));
+      return {data:r.data, tried};
+    }
   }
-  return null;
+  return {data:null, tried};
+}
+function triedText(tried){
+  return tried.map(t => `${t.src}: ${t.st === 'found' ? 'нашёл' : t.st === 'not_found' ? 'такой книги нет' : t.why}`).join(' · ');
+}
+const anyUnavailable = tried => tried.some(t => t.st === 'unavailable');
+
+/* ───────────────────────── сохранение ───────────────────────── */
+const seriesLocation = () => localStorage.getItem('s_location') || '';
+const seriesGenre    = () => localStorage.getItem('s_genre') || '';
+const autoMode       = () => localStorage.getItem('s_auto') !== '0';   // по умолчанию — включено
+
+function newBook(fields){
+  const now = nowISO();
+  const b = Object.assign({
+    uid: uuid(), date_added: now.slice(0,10), device: deviceName(),
+    format: 'Бумажная', status: 'Не начата', copies: 1, exported: 0,
+  }, fields);
+  b.title = (b.title || '').trim();
+  b.title_norm = normText(b.title);
+  b.pending = b.title ? 0 : 1;
+  b.needs_review = (b.pending || !(b.authors||'').trim() || !b.genre) ? 1 : 0;
+  b.updated_at = now;
+  delete b.cover_url;
+  return b;
+}
+async function saveFound(data){
+  const b = newBook(Object.assign({}, data, {location: seriesLocation(), genre: seriesGenre()}));
+  await putBook(b); await refreshCount(); return b;
+}
+async function savePending(isbn13){
+  const b = newBook({isbn13, title:'', meta_source:'phone', location: seriesLocation(), genre: seriesGenre()});
+  await putBook(b); await refreshCount(); return b;
 }
 
-/* ───────────────────────── сканер штрихкода ───────────────────────── */
+/* ───────────────────────── камера ───────────────────────── */
 const ZXING_URL = 'https://cdn.jsdelivr.net/npm/@zxing/browser@0.1.5/+esm';
-let stream = null, zxingControls = null, rafId = 0;
+let stream = null, zxingControls = null, rafId = 0, onCodeCb = null;
 
-async function startScan(onCode, onStatus){
+async function startCamera(onCode){
+  onCodeCb = onCode;
   const video = $('#video');
   try {
     stream = await navigator.mediaDevices.getUserMedia({
       video:{facingMode:{ideal:'environment'}, width:{ideal:1280}, height:{ideal:720}}, audio:false});
   } catch(e){
     throw new Error(e.name === 'NotAllowedError'
-      ? 'Доступ к камере запрещён. Разрешите камеру в настройках сайта.'
-      : (location.protocol !== 'https:' && location.hostname !== 'localhost'
-         ? 'Камера работает только по HTTPS. Откройте приложение по https-адресу.'
+      ? 'Доступ к камере запрещён. Разрешите камеру для этого сайта в настройках браузера.'
+      : (!window.isSecureContext
+         ? 'Камера работает только по https-адресу.'
          : 'Камера недоступна: ' + e.message));
   }
   video.srcObject = stream; await video.play();
-  $('#camera-box').classList.remove('hidden'); $('#btn-scan').classList.add('hidden');
+  $('#camera-box').classList.remove('hidden');
 
   if('BarcodeDetector' in window){
     const supported = await BarcodeDetector.getSupportedFormats();
     const want = ['ean_13','ean_8'].filter(f => supported.includes(f));
     if(want.includes('ean_13')){
-      onStatus('Сканирую (встроенный детектор)…');
       const det = new BarcodeDetector({formats: want});
       const loop = async () => {
         if(!stream) return;
         try {
           const codes = await det.detect(video);
           const book = codes.map(c => c.rawValue).find(isBookEAN);
-          if(book){ onCode(book); return; }
+          if(book && onCodeCb) onCodeCb(book);
         } catch(_){ /* кадр не распознан — продолжаем */ }
         rafId = requestAnimationFrame(loop);
       };
       loop();
-      return;
+      return 'встроенный детектор';
     }
   }
-  onStatus('Загружаю библиотеку распознавания…');
   let ZX;
   try { ZX = await import(ZXING_URL); }
-  catch(e){ stopScan(); throw new Error('Встроенного детектора нет, а библиотеку распознавания не удалось загрузить (нужен интернет при первом запуске). Введите ISBN вручную.'); }
-  onStatus('Сканирую (ZXing)…');
+  catch(e){ stopCamera(); throw new Error('Не удалось загрузить распознавание штрихкода (нужен интернет при первом запуске). Введите ISBN вручную.'); }
   const reader = new ZX.BrowserMultiFormatReader();
-  zxingControls = await reader.decodeFromVideoElement(video, (result, err) => {
-    if(result && isBookEAN(result.getText())) onCode(result.getText());
+  zxingControls = await reader.decodeFromVideoElement(video, result => {
+    if(result && isBookEAN(result.getText()) && onCodeCb) onCodeCb(result.getText());
   });
+  return 'ZXing';
 }
-function stopScan(){
+function stopCamera(){
   if(rafId) cancelAnimationFrame(rafId), rafId = 0;
   if(zxingControls){ try{ zxingControls.stop(); }catch(_){} zxingControls = null; }
   if(stream){ stream.getTracks().forEach(t => t.stop()); stream = null; }
-  $('#video').srcObject = null;
-  $('#camera-box').classList.add('hidden'); $('#btn-scan').classList.remove('hidden');
+  const v = $('#video'); if(v) v.srcObject = null;
+  $('#camera-box').classList.add('hidden');
+}
+const cameraOn = () => !!stream;
+
+/* ───────────────────────── серия сканирования ─────────────────────────
+ * series — то, что отсканировано с момента нажатия «Сканировать».
+ * busy — пока обрабатывается один код, другие игнорируются.
+ * lastCode/lastAt — тот же штрихкод в кадре не обрабатывается повторно 4 с. */
+let series = [], busy = false, lastCode = '', lastAt = 0, waitingChoice = false;
+const seen = () => new Set(series.filter(s => s.state !== 'skipped').map(s => s.isbn));
+
+function flash(kind){
+  const f = $('#flash'); f.className = 'flash ' + kind;
+  setTimeout(() => f.className = 'flash', 350);
+  if(navigator.vibrate) navigator.vibrate(kind === 'ok' ? 60 : [40,60,40]);
 }
 
-/* ───────────────────────── UI ───────────────────────── */
-const $  = s => document.querySelector(s);
-const $$ = s => [...document.querySelectorAll(s)];
-let toastTimer = 0;
-function toast(msg, ms=2600){
-  const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden');
-  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add('hidden'), ms);
+async function processCode(raw, {fromCamera}){
+  const isbn = normISBN(raw);
+  if(!isbn){
+    showLast(`<b>Это не ISBN</b> — контрольная сумма не сходится: ${esc(raw)}`, '', []);
+    return;
+  }
+  const now = Date.now();
+  if(fromCamera){
+    if(busy || waitingChoice) return;
+    if(isbn === lastCode && now - lastAt < 4000) return;
+    lastCode = isbn; lastAt = now;
+    if(seen().has(isbn)){
+      flash('dup');
+      showLast(`Эта книга уже отсканирована в этой серии`, fmtISBN(isbn), []);
+      return;
+    }
+  }
+  busy = true;
+  try {
+    const exist = await findByISBN(isbn);
+    if(exist){
+      flash('dup');
+      addSeries({isbn, uid: exist.uid, title: displayTitle(exist), state:'dup'});
+      showLast(`<b>Уже в каталоге:</b> ${esc(displayTitle(exist))}`, '',
+        [['Открыть', () => openForm(exist, {source: exist.meta_source})]]);
+      return;
+    }
+
+    showLast(`Ищу ${fmtISBN(isbn)}…`, '', []);
+    const {data, tried} = await lookupISBN(isbn);
+    const why = triedText(tried);
+
+    if(data){
+      flash('ok');
+      if(autoMode()){
+        const b = await saveFound(data);
+        const s = addSeries({isbn, uid:b.uid, title:b.title, authors:b.authors, state:'saved'});
+        showLast(`<b>✓ Сохранено:</b> ${esc(b.title)}${b.authors ? ' — ' + esc(b.authors) : ''}`, '',
+          [['Править', () => openForm(b, {source:b.meta_source})], ['Отменить', () => undoSeries(s)]]);
+      } else {
+        waitingChoice = true;
+        showLast(`<b>Нашлось:</b> ${esc(data.title)}${data.authors ? ' — ' + esc(data.authors) : ''}`, '', [
+          ['Сохранить', async () => { const b = await saveFound(data);
+              addSeries({isbn, uid:b.uid, title:b.title, state:'saved'}); doneChoice('✓ Сохранено: ' + b.title); }],
+          ['Править', () => { waitingChoice = false; openForm(Object.assign({}, data, {location:seriesLocation(), genre:seriesGenre()}), {source:data.meta_source, isNew:true}); }],
+          ['Пропустить', () => { addSeries({isbn, title:data.title, state:'skipped'}); doneChoice('Пропущено'); }],
+        ]);
+      }
+    } else {
+      flash('dup');
+      const note = anyUnavailable(tried)
+        ? 'Поиск был неполным — после добавления ключа нажмите в каталоге «Найти данные снова».'
+        : 'Ни один каталог эту книгу не знает — данные придётся вписать.';
+      if(autoMode()){
+        const b = await savePending(isbn);
+        const s = addSeries({isbn, uid:b.uid, title:displayTitle(b), state:'pending'});
+        showLast(`<b>Не найдено — сохранено в «допишу потом»:</b> ${fmtISBN(isbn)}`, why + '. ' + note,
+          [['Вписать сейчас', () => openForm(b, {source:'manual'})], ['Отменить', () => undoSeries(s)]]);
+      } else {
+        waitingChoice = true;
+        showLast(`<b>Не найдено:</b> ${fmtISBN(isbn)}`, why + '. ' + note, [
+          ['Допишу потом', async () => { const b = await savePending(isbn);
+              addSeries({isbn, uid:b.uid, title:displayTitle(b), state:'pending'}); doneChoice('Сохранено в «допишу потом»'); }],
+          ['Вписать сейчас', () => { waitingChoice = false; openForm({isbn13:isbn, location:seriesLocation(), genre:seriesGenre()}, {source:'manual', isNew:true, why}); }],
+          ['Пропустить', () => { addSeries({isbn, title:'ISBN ' + fmtISBN(isbn), state:'skipped'}); doneChoice('Пропущено'); }],
+        ]);
+      }
+    }
+  } catch(err){
+    showLast(`<b>Ошибка:</b> ${esc(err.message)}`, '', []);
+  } finally {
+    busy = false;
+  }
 }
-function fillSelect(sel, values, blank){
-  sel.innerHTML = (blank ? `<option value="">${blank}</option>` : '') +
-    values.map(v => `<option>${v}</option>`).join('');
+function doneChoice(text){
+  waitingChoice = false;
+  showLast(esc(text), '', []);
+  if(!cameraOn()) hideLastSoon();
 }
-function initSelects(){
-  fillSelect($('[name=genre]'), GENRES, '— не выбран —');
-  fillSelect($('[name=location]'), LOCATIONS, '— не выбрано —');
-  fillSelect($('[name=format]'), FORMATS);
-  fillSelect($('[name=status]'), STATUSES);
-  fillSelect($('#f-genre'), GENRES, 'все жанры');
-  fillSelect($('#f-status'), STATUSES, 'любой статус');
+let lastTimer = 0;
+function showLast(html, why, actions){
+  clearTimeout(lastTimer);
+  const box = $('#last'); box.classList.remove('hidden');
+  $('#last-text').innerHTML = html;
+  $('#last-why').textContent = why || '';
+  const acts = $('#last-acts'); acts.innerHTML = '';
+  for(const [label, fn] of actions){
+    const b = document.createElement('button');
+    b.className = 'btn btn-sm ' + (label === 'Отменить' || label === 'Пропустить' ? 'btn-ghost' : 'btn-primary');
+    b.textContent = label;
+    b.onclick = fn;
+    acts.appendChild(b);
+  }
+}
+function hideLastSoon(){ lastTimer = setTimeout(() => $('#last').classList.add('hidden'), 6000); }
+
+function addSeries(entry){
+  series.unshift(entry);
+  renderSeries();
+  return entry;
+}
+async function undoSeries(entry){
+  if(entry.uid){ await delBook(entry.uid); await refreshCount(); }
+  entry.state = 'skipped';
+  lastCode = '';
+  renderSeries();
+  showLast('Отменено — эту книгу можно отсканировать заново', '', []);
+}
+function renderSeries(){
+  const box = $('#series-box');
+  if(!series.length){ box.classList.add('hidden'); return; }
+  box.classList.remove('hidden');
+  const n = st => series.filter(s => s.state === st).length;
+  const parts = [`сохранено ${n('saved')}`];
+  if(n('pending')) parts.push(`допишу потом ${n('pending')}`);
+  if(n('dup')) parts.push(`уже были ${n('dup')}`);
+  if(n('skipped')) parts.push(`пропущено ${n('skipped')}`);
+  $('#series-count').textContent = parts.join(', ');
+  const icon = {saved:'✓', pending:'…', dup:'=', skipped:'×'};
+  $('#series-list').innerHTML = series.slice(0, 30).map(s =>
+    `<li class="st-${s.state}" ${s.uid ? `data-uid="${s.uid}"` : ''}><span class="ic">${icon[s.state]}</span>${esc(s.title || 'ISBN ' + fmtISBN(s.isbn))}</li>`).join('');
 }
 
-function showView(name){
-  $$('.view').forEach(v => v.classList.add('hidden'));
-  $('#view-' + name).classList.remove('hidden');
-  $$('.tab').forEach(t => t.classList.toggle('active', t.dataset.view === name));
-  if(name !== 'scan') stopScan();
-  if(name === 'list') renderList();
-  if(name === 'export') renderSyncInfo();
+async function startSeries(){
+  $('#scan-hint').textContent = '';
+  try {
+    const how = await startCamera(code => processCode(code, {fromCamera:true}));
+    $('#btn-scan').classList.add('hidden');
+    $('#btn-stop').classList.remove('hidden');
+    $('#scan-hint').textContent = autoMode()
+      ? 'Наводите на штрихкоды по очереди — найденные сохраняются сами. (' + how + ')'
+      : 'Наводите на штрихкод — после каждой книги спрошу, что делать. (' + how + ')';
+    $('#series-opts').open = false;
+  } catch(err){
+    $('#scan-hint').textContent = err.message;
+  }
+}
+function endSeries(){
+  stopCamera();
+  $('#btn-scan').classList.remove('hidden');
+  $('#btn-stop').classList.add('hidden');
+  $('#scan-hint').textContent = series.length ? 'Серия закончена. Новая серия — кнопка «Сканировать».' : '';
+  hideLastSoon();
 }
 
-/* карточка книги */
-let editingUid = null;
-function fillForm(data, {source, dup}={}){
+/* ───────────────────────── карточка книги ───────────────────────── */
+let editingUid = null, formIsNew = false, resumeCamera = false, returnTo = 'scan';
+
+function openForm(data, {source, isNew=false, dup, why}={}){
+  resumeCamera = cameraOn();
+  if(resumeCamera) stopCamera();
+  returnTo = currentView;
+  if(currentView !== 'scan') showView('scan', {keepForm:true});
+  editingUid = (!isNew && data && data.uid) ? data.uid : null;
+  formIsNew = isNew || !editingUid;
+
   const f = $('#form-book');
+  $('#scan-area').classList.add('hidden');
   f.classList.remove('hidden');
   f.reset();
   for(const [k, v] of Object.entries(data||{})){
     const el = f.elements[k];
-    if(el && v !== null && v !== undefined) el.value = v;
+    if(el && v !== null && v !== undefined && !(el instanceof RadioNodeList)) el.value = v;
   }
   if(!f.elements.format.value) f.elements.format.value = 'Бумажная';
   if(!f.elements.status.value) f.elements.status.value = 'Не начата';
   if(!f.elements.copies.value) f.elements.copies.value = 1;
 
+  const labels = {google_books:'данные: Google Books', openlibrary:'данные: Open Library'};
   const badge = $('#src-badge');
-  const labels = {google_books:'данные: Google Books', openlibrary:'данные: Open Library',
-                  manual:'ввод вручную', phone:'ввод вручную'};
-  badge.textContent = labels[source] || labels.manual;
-  badge.className = 'badge ' + (source && source !== 'manual' ? 'auto' : 'manual');
+  badge.textContent = labels[source] || 'ввод вручную';
+  badge.className = 'badge ' + (labels[source] ? 'auto' : 'manual');
+  badge.dataset.src = labels[source] ? source : 'manual';
 
   const cov = $('#cover');
   if(data && data.cover_url){ cov.src = data.cover_url; cov.classList.remove('hidden'); }
   else cov.classList.add('hidden');
 
   const w = $('#dup-warn');
-  if(dup){ w.textContent = `Такая книга уже есть в каталоге (${dup}). Сохранение обновит существующую запись.`;
-           w.classList.remove('hidden'); }
-  else w.classList.add('hidden');
+  if(dup){ w.textContent = dup; w.classList.remove('hidden'); } else w.classList.add('hidden');
+  $('#form-why').textContent = why || '';
 
-  f.scrollIntoView({behavior:'smooth', block:'start'});
-  if(!f.elements.title.value) f.elements.title.focus();
+  window.scrollTo({top:0, behavior:'smooth'});
+  if(!f.elements.title.value) setTimeout(() => f.elements.title.focus(), 300);
 }
-function hideForm(){ $('#form-book').classList.add('hidden'); editingUid = null; }
-
-async function handleISBN(raw){
-  const msg = $('#isbn-msg');
-  const isbn13 = normISBN(raw);
-  if(!isbn13){
-    msg.className = 'msg err';
-    msg.textContent = 'Это не похоже на ISBN: контрольная сумма не сходится. Проверьте цифры.';
-    return;
-  }
-  const exist = await findByISBN(isbn13);
-  if(exist){
-    msg.className = 'msg ok'; msg.textContent = 'Книга уже в каталоге — открыл для правки.';
-    editingUid = exist.uid;
-    fillForm(exist, {source: exist.meta_source, dup: 'добавлена ' + (exist.date_added||'')});
-    return;
-  }
-  msg.className = 'msg'; msg.textContent = 'Ищу по ISBN…';
-  const data = await lookupISBN(isbn13);
+async function closeForm(){
+  $('#form-book').classList.add('hidden');
+  $('#scan-area').classList.remove('hidden');
   editingUid = null;
-  if(data){
-    msg.className = 'msg ok'; msg.textContent = 'Нашлось: ' + (data.meta_source === 'google_books' ? 'Google Books' : 'Open Library') + '. Проверьте поля и сохраните.';
-    fillForm(data, {source: data.meta_source});
-  } else {
-    msg.className = 'msg err';
-    msg.textContent = 'Ни Google Books, ни Open Library этот ISBN не знают. Заполните поля вручную — запись будет помечена «проверить».';
-    fillForm({isbn13, needs_review:1}, {source:'manual'});
-  }
+  if(returnTo === 'list'){ showView('list'); return; }
+  if(resumeCamera){ resumeCamera = false; await startSeries(); }
 }
 
 async function saveForm(e){
   e.preventDefault();
   const f = e.target, fd = Object.fromEntries(new FormData(f).entries());
   const title = (fd.title||'').trim();
-  if(!title){ toast('Название обязательно'); return; }
+  if(!title){ toast('Впишите название'); f.elements.title.focus(); return; }
 
   const isbn13 = normISBN(fd.isbn13);
   if(fd.isbn13 && fd.isbn13.trim() && !isbn13){
-    $('#isbn-msg').className = 'msg err';
-    $('#isbn-msg').textContent = 'ISBN в карточке некорректен — исправьте или очистите поле.';
-    return;
+    toast('ISBN некорректен — исправьте или очистите поле'); f.elements.isbn13.focus(); return;
   }
   let rec = editingUid ? await getBook(editingUid) : null;
   if(!rec && isbn13) rec = await findByISBN(isbn13);
-  if(!rec) rec = await findByTitle(title);
-
-  const now = new Date().toISOString().slice(0,19);
-  const book = Object.assign({
-    uid: uuid(), date_added: now.slice(0,10), meta_source: 'manual',
-    device: navigator.userAgent.includes('Android') ? 'Android' : (/iPhone|iPad/.test(navigator.userAgent) ? 'iOS' : 'браузер'),
-  }, rec || {}, {
+  if(!rec && formIsNew) {
+    const same = await findByTitle(title);
+    if(same && !confirm(`Книга «${same.title}» уже есть в каталоге. Сохранить ещё одну запись?`)) return;
+  }
+  const base = rec || newBook({meta_source: $('#src-badge').dataset.src || 'manual'});
+  const book = Object.assign(base, {
     isbn13: isbn13 || null,
     title, title_norm: normText(title),
-    authors: (fd.authors||'').trim(),
     subtitle: (fd.subtitle||'').trim(),
+    authors: (fd.authors||'').trim(),
     publisher: (fd.publisher||'').trim(),
     year: fd.year ? +fd.year : null,
     pages: fd.pages ? +fd.pages : null,
@@ -318,30 +483,33 @@ async function saveForm(e){
     copies: fd.copies ? +fd.copies : 1,
     rating: fd.rating ? +fd.rating : null,
     notes: (fd.notes||'').trim(),
-    needs_review: (!(fd.authors||'').trim() || !fd.genre) ? 1 : 0,
-    updated_at: now, exported: 0,
+    pending: 0,
+    updated_at: nowISO(), exported: 0,
   });
-  if($('#src-badge').classList.contains('auto') && !rec) book.meta_source = $('#src-badge').textContent.includes('Google') ? 'google_books' : 'openlibrary';
-
+  book.needs_review = (!book.authors || !book.genre) ? 1 : 0;
   await putBook(book);
-  hideForm();
-  $('#isbn-input').value = '';
-  $('#isbn-msg').className = 'msg ok';
-  $('#isbn-msg').textContent = (rec ? 'Обновлено: ' : 'Добавлено: ') + book.title;
-  toast(rec ? 'Запись обновлена' : 'Книга добавлена в каталог');
+  // обновить строку серии, если книга оттуда
+  const s = series.find(x => x.uid === book.uid || (book.isbn13 && x.isbn === book.isbn13 && x.state !== 'skipped'));
+  if(s){ s.uid = book.uid; s.title = book.title; s.state = s.state === 'dup' ? 'dup' : 'saved'; renderSeries(); }
+  else if(currentView === 'scan' && returnTo === 'scan' && book.isbn13) addSeries({isbn:book.isbn13, uid:book.uid, title:book.title, state:'saved'});
   await refreshCount();
+  toast(rec ? 'Запись обновлена' : 'Книга добавлена в каталог');
+  showLast(`<b>✓ Сохранено:</b> ${esc(book.title)}`, '', []);
+  await closeForm();
+  if(!cameraOn()) hideLastSoon();
 }
 
-/* каталог */
+/* ───────────────────────── каталог ───────────────────────── */
 async function renderList(){
   const q = normText($('#search').value);
   const g = $('#f-genre').value, st = $('#f-status').value, sync = $('#f-sync').value;
-  let books = await allBooks();
-  books = books.filter(b => {
+  const all = await allBooks();
+  const books = all.filter(b => {
     if(g && b.genre !== g) return false;
     if(st && b.status !== st) return false;
     if(sync === 'new' && b.exported) return false;
     if(sync === 'review' && !b.needs_review) return false;
+    if(sync === 'pending' && !b.pending) return false;
     if(q){
       const hay = normText([b.title,b.subtitle,b.authors,b.publisher,b.notes,b.isbn13].join(' '));
       if(!hay.includes(q)) return false;
@@ -349,17 +517,21 @@ async function renderList(){
     return true;
   }).sort((a,b) => (b.updated_at||'').localeCompare(a.updated_at||''));
 
-  $('#list-count').textContent = `показано ${books.length} из ${(await allBooks()).length}`;
+  const pend = all.filter(b => b.pending).length;
+  $('#pending-bar').classList.toggle('hidden', !pend);
+  $('#pending-text').textContent = `Допишу потом: ${pend}`;
+
+  $('#list-count').textContent = `показано ${books.length} из ${all.length}`;
   $('#list').innerHTML = books.map(b => `
-    <li data-uid="${b.uid}">
-      <div class="t">${b.exported ? '' : '<span class="dot-new" title="ещё не выгружено на ПК"></span>'}${esc(b.title)}</div>
-      <div class="a">${esc(b.authors || '— автор не указан —')}</div>
+    <li data-uid="${b.uid}" class="${b.pending ? 'is-pending' : ''}">
+      <div class="t">${b.exported ? '' : '<span class="dot-new" title="ещё не выгружено на ПК"></span>'}${esc(displayTitle(b))}</div>
+      <div class="a">${b.pending ? 'нажмите «Править», чтобы вписать название и автора' : esc(b.authors || '— автор не указан —')}</div>
       <div class="m">
         ${b.year ? `<span>${b.year}</span>` : ''}
         ${b.genre ? `<span>${esc(b.genre)}</span>` : ''}
         ${b.location ? `<span>${esc(b.location)}</span>` : ''}
         ${b.isbn13 ? `<span>ISBN ${b.isbn13}</span>` : '<span>без ISBN</span>'}
-        ${b.needs_review ? '<span style="background:#fee;color:#b42318">проверить</span>' : ''}
+        ${b.needs_review ? '<span class="tag-review">проверить</span>' : ''}
       </div>
       <div class="acts">
         <button class="edit">Править</button>
@@ -369,13 +541,36 @@ async function renderList(){
 }
 const esc = s => String(s==null?'':s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
+/** Повторный поиск для «допишу потом» — например, после того как добавлен ключ. */
+async function retryPending(){
+  const btn = $('#btn-retry'); btn.disabled = true;
+  const pend = (await allBooks()).filter(b => b.pending && b.isbn13);
+  let found = 0, still = 0, unavailable = false;
+  for(let i = 0; i < pend.length; i++){
+    btn.textContent = `Ищу ${i+1} из ${pend.length}…`;
+    const b = pend[i];
+    localStorage.removeItem('isbn:' + b.isbn13);
+    const {data, tried} = await lookupISBN(b.isbn13);
+    if(data){
+      Object.assign(b, {title:data.title, title_norm:normText(data.title), subtitle:data.subtitle||'',
+        authors:data.authors||'', publisher:data.publisher||'', year:data.year||null, pages:data.pages||null,
+        meta_source:data.meta_source, pending:0, updated_at:nowISO(), exported:0});
+      b.needs_review = (!b.authors || !b.genre) ? 1 : 0;
+      await putBook(b); found++;
+    } else { still++; if(anyUnavailable(tried)) unavailable = true; }
+  }
+  btn.disabled = false; btn.textContent = 'Найти данные снова';
+  toast(`Нашлось ${found}, по-прежнему нет ${still}` + (unavailable ? ' (часть источников недоступна — проверьте ключ)' : ''), 4500);
+  await refreshCount(); await renderList();
+}
+
 async function refreshCount(){
   const all = await allBooks();
   const neu = all.filter(b => !b.exported).length;
   $('#count').textContent = all.length + (neu ? ` (+${neu})` : '');
 }
 
-/* выгрузка */
+/* ───────────────────────── выгрузка ───────────────────────── */
 const CSV_COLS = [['isbn13','ISBN'],['authors','Автор'],['title','Название'],['genre','Жанр'],
   ['publisher','Издательство'],['year','Год'],['pages','Страниц'],['format','Формат'],
   ['location','Место хранения'],['status','Статус'],['rating','Оценка'],['notes','Заметки'],['uid','uid']];
@@ -390,9 +585,8 @@ async function exportPayload(kind){
   if(!books.length){ toast('Каталог пуст — выгружать нечего'); return null; }
   const stamp = new Date().toISOString().slice(0,10);
   if(kind === 'csv') return {name:`library-${stamp}.csv`, type:'text/csv;charset=utf-8', body:csvOf(books), books};
-  const body = JSON.stringify({
-    schema:'home-library/v2', exported_at:new Date().toISOString().slice(0,19),
-    device: books[0].device || 'телефон', count: books.length, books}, null, 1);
+  const body = JSON.stringify({schema:'home-library/v2', exported_at:nowISO(),
+    device: deviceName(), count: books.length, books}, null, 1);
   return {name:`library-${stamp}.json`, type:'application/json', body, books};
 }
 function download(name, type, body){
@@ -402,22 +596,31 @@ function download(name, type, body){
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
 async function markExported(books){
-  const now = new Date().toISOString().slice(0,19);
+  const now = nowISO();
   for(const b of books){ b.exported = 1; b.exported_at = now; await putBook(b); }
   await refreshCount(); renderSyncInfo();
 }
 async function renderSyncInfo(){
   const all = await allBooks();
-  const neu = all.filter(b => !b.exported);
-  $('#sync-info').textContent = `Всего на телефоне: ${all.length}. Не выгружено на ПК: ${neu.length}.`;
+  const neu = all.filter(b => !b.exported).length;
+  $('#sync-info').textContent = `Всего на телефоне: ${all.length}. Не выгружено на ПК: ${neu}.`;
   $('#sync-url').value = localStorage.getItem('sync_url') || '';
+  $('#gkey').value = gKey();
+  if(location.protocol === 'https:' && !$('#sync-msg').textContent){
+    $('#sync-msg').className = 'msg';
+    $('#sync-msg').textContent = 'Отсюда (https) прямая отправка на ПК браузером запрещена — пользуйтесь «Отправить файл…».';
+  }
 }
-
 async function pushToPC(e){
   e.preventDefault();
   const url = $('#sync-url').value.trim().replace(/\/$/,'');
   const msg = $('#sync-msg');
   if(!/^https?:\/\/.+/.test(url)){ msg.className='msg err'; msg.textContent='Укажите адрес вида http://192.168.1.50:8765'; return; }
+  if(location.protocol === 'https:' && url.startsWith('http:')){
+    msg.className = 'msg err';
+    msg.textContent = 'С https-адреса браузер не отпускает данные на http-адрес ПК. Используйте «Отправить файл…».';
+    return;
+  }
   localStorage.setItem('sync_url', url);
   const p = await exportPayload('json'); if(!p) return;
   msg.className = 'msg'; msg.textContent = 'Отправляю…';
@@ -426,12 +629,76 @@ async function pushToPC(e){
     if(!r.ok) throw new Error('ПК ответил ' + r.status);
     const res = await r.json().catch(() => ({}));
     msg.className = 'msg ok';
-    msg.textContent = `Принято на ПК: добавлено ${res.added ?? '?'}, обновлено ${res.updated ?? '?'}.`;
+    msg.textContent = `Принято на ПК: добавлено ${res.added ?? '?'}, обновлено ${res.updated ?? '?'}` +
+      (res.pending ? `, без данных ${res.pending}` : '') + '.';
     await markExported(p.books);
   } catch(err){
     msg.className = 'msg err';
-    msg.textContent = 'Не отправилось: ' + err.message + '. Проверьте, что на ПК запущен sync_server.py и телефон в той же сети Wi-Fi.';
+    msg.textContent = 'Не отправилось: ' + err.message + '. Проверьте, что на ПК запущен сервер и телефон в той же сети Wi-Fi.';
   }
+}
+
+async function saveKey(e){
+  e.preventDefault();
+  const key = $('#gkey').value.trim();
+  const msg = $('#key-msg');
+  if(!key){ localStorage.removeItem('gbooks_key'); msg.className='msg'; msg.textContent='Ключ удалён — поиск только через Open Library.'; return; }
+  msg.className = 'msg'; msg.textContent = 'Проверяю ключ…';
+  const r = await fromGoogle('9785041620967', key);   // любой ISBN: важен ответ сервера, а не книга
+  if(r.st === 'unavailable'){
+    msg.className = 'msg err'; msg.textContent = 'Ключ не сохранён: ' + r.why + '.';
+    return;
+  }
+  localStorage.setItem('gbooks_key', key);
+  msg.className = 'msg ok';
+  msg.textContent = 'Ключ работает и сохранён. Для книг из «допишу потом» нажмите в каталоге «Найти данные снова».';
+}
+
+/* ───────────────────────── UI-служебное ───────────────────────── */
+const $  = s => document.querySelector(s);
+const $$ = s => [...document.querySelectorAll(s)];
+let toastTimer = 0;
+function toast(msg, ms=2600){
+  const t = $('#toast'); t.textContent = msg; t.classList.remove('hidden');
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.classList.add('hidden'), ms);
+}
+function fillSelect(sel, values, blank){
+  sel.innerHTML = (blank !== undefined ? `<option value="">${blank}</option>` : '') +
+    values.map(v => `<option>${v}</option>`).join('');
+}
+function initSelects(){
+  fillSelect($('[name=genre]'), GENRES, '— не выбран —');
+  fillSelect($('[name=location]'), LOCATIONS, '— не выбрано —');
+  fillSelect($('[name=format]'), FORMATS);
+  fillSelect($('[name=status]'), STATUSES);
+  fillSelect($('#f-genre'), GENRES, 'все жанры');
+  fillSelect($('#f-status'), STATUSES, 'любой статус');
+  fillSelect($('#s-location'), LOCATIONS, '— не указано —');
+  fillSelect($('#s-genre'), GENRES, '— без жанра —');
+  $('#s-location').value = seriesLocation();
+  $('#s-genre').value = seriesGenre();
+  $('#s-auto').checked = autoMode();
+  renderSeriesSummary();
+}
+function renderSeriesSummary(){
+  const parts = [seriesLocation() || 'место не указано'];
+  if(seriesGenre()) parts.push(seriesGenre());
+  parts.push(autoMode() ? 'сохранять сразу' : 'спрашивать');
+  $('#series-summary').textContent = parts.join(' · ');
+}
+
+let currentView = 'scan';
+function showView(name, {keepForm=false}={}){
+  if(name !== 'scan' && cameraOn()) endSeries();
+  if(!keepForm && !$('#form-book').classList.contains('hidden')){
+    $('#form-book').classList.add('hidden'); $('#scan-area').classList.remove('hidden'); editingUid = null; resumeCamera = false;
+  }
+  currentView = name;
+  $$('.view').forEach(v => v.classList.add('hidden'));
+  $('#view-' + name).classList.remove('hidden');
+  $$('.tab').forEach(t => t.classList.toggle('active', t.dataset.view === name));
+  if(name === 'list') renderList();
+  if(name === 'export') renderSyncInfo();
 }
 
 /* ───────────────────────── запуск ───────────────────────── */
@@ -439,44 +706,46 @@ function wire(){
   initSelects();
   $$('.tab').forEach(t => t.onclick = () => showView(t.dataset.view));
 
-  $('#btn-scan').onclick = async () => {
-    $('#scan-hint').textContent = '';
-    try {
-      await startScan(code => {
-        stopScan();
-        if(navigator.vibrate) navigator.vibrate(60);
-        $('#isbn-input').value = code;
-        $('#scan-hint').textContent = 'Распознано: ' + code;
-        handleISBN(code);
-      }, s => $('#scan-hint').textContent = s);
-    } catch(err){
-      $('#scan-hint').textContent = err.message;
-    }
-  };
-  $('#btn-stop').onclick = () => { stopScan(); $('#scan-hint').textContent = ''; };
+  $('#s-location').onchange = e => { localStorage.setItem('s_location', e.target.value); renderSeriesSummary(); };
+  $('#s-genre').onchange    = e => { localStorage.setItem('s_genre', e.target.value); renderSeriesSummary(); };
+  $('#s-auto').onchange     = e => { localStorage.setItem('s_auto', e.target.checked ? '1' : '0'); renderSeriesSummary(); };
 
-  $('#form-isbn').onsubmit = e => { e.preventDefault(); handleISBN($('#isbn-input').value); };
+  $('#btn-scan').onclick = startSeries;
+  $('#btn-stop').onclick = endSeries;
+  $('#series-list').onclick = async e => {
+    const li = e.target.closest('li[data-uid]'); if(!li) return;
+    const b = await getBook(li.dataset.uid); if(b) openForm(b, {source:b.meta_source});
+  };
+
+  $('#form-isbn').onsubmit = e => {
+    e.preventDefault();
+    const v = $('#isbn-input').value;
+    $('#isbn-input').value = '';
+    processCode(v, {fromCamera:false});
+  };
   $('#form-book').onsubmit = saveForm;
-  $('#btn-cancel').onclick = () => { hideForm(); $('#isbn-msg').textContent = ''; };
-  $('#btn-blank').onclick = () => { editingUid = null; $('#isbn-msg').textContent=''; fillForm({needs_review:1},{source:'manual'}); };
+  $('#btn-back').onclick = closeForm;
+  $('#btn-cancel').onclick = closeForm;
+  $('#btn-blank').onclick = () => openForm({location:seriesLocation(), genre:seriesGenre()}, {source:'manual', isNew:true});
 
   $('#search').oninput = renderList;
   ['#f-genre','#f-status','#f-sync'].forEach(s => $(s).onchange = renderList);
+  $('#btn-retry').onclick = retryPending;
   $('#list').onclick = async e => {
     const li = e.target.closest('li[data-uid]'); if(!li) return;
     const uid = li.dataset.uid;
     if(e.target.classList.contains('del')){
       const b = await getBook(uid);
-      if(confirm(`Удалить «${b.title}» с телефона? На ПК запись останется, если уже выгружена.`)){
+      if(confirm(`Удалить «${displayTitle(b)}» с телефона? На ПК запись останется, если уже выгружена.`)){
         await delBook(uid); await renderList(); await refreshCount(); toast('Удалено');
       }
     } else if(e.target.classList.contains('edit')){
       const b = await getBook(uid);
-      editingUid = uid; showView('scan');
-      fillForm(b, {source:b.meta_source});
+      openForm(b, {source:b.meta_source});
     }
   };
 
+  $('#form-key').onsubmit = saveKey;
   $('#btn-export-json').onclick = async () => {
     const p = await exportPayload('json'); if(!p) return;
     download(p.name, p.type, p.body); await markExported(p.books);
@@ -515,3 +784,5 @@ function wire(){
     navigator.serviceWorker.register('sw.js').catch(e => console.warn('SW не зарегистрирован:', e.message));
 }
 document.addEventListener('DOMContentLoaded', wire);
+// крючок для автотестов: прогнать код «как будто с камеры» без камеры
+window.__libTest = {processCode, allBooks, wipeBooks};
