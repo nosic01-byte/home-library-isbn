@@ -128,7 +128,10 @@ async function googleQuery(q, key){
   if(r.status !== 200 || !r.body) return {st:'unavailable', why: 'ошибка ' + r.status};
   return {st:'ok', items: r.body.items || []};
 }
-const gData = v => ({title:v.title, subtitle:v.subtitle||'', authors:(v.authors||[]).join(', '),
+/* Записи электронных площадок у Google часто несут чужой печатный ISBN (08.12.2026: из 4 ISBN Пелевина
+ * от Эксмо у Google верна 1 — остальные «ЛитРес», «Litres», «Алисторус» с чужими книгами). */
+const SUSPECT_PUB = /литрес|litres|алисторус/i;
+const gData = v => ({suspect: SUSPECT_PUB.test(v.publisher || ''), title:v.title, subtitle:v.subtitle||'', authors:(v.authors||[]).join(', '),
   publisher:v.publisher||'', year:yearOf(v.publishedDate), pages:v.pageCount||null,
   cover_url:((v.imageLinks||{}).thumbnail||'').replace(/^http:/,'https:'), meta_source:'google_books', isbn_checked:2});
 async function fromGoogle(isbn13, keyOverride){
@@ -153,7 +156,8 @@ async function fromOpenLibrary(isbn13){
     publisher:(v.publishers||[]).map(p=>p.name).join(', '), year:yearOf(v.publish_date),
     pages:v.number_of_pages||null, cover_url:(v.cover||{}).medium||'', meta_source:'openlibrary', isbn_checked:2}, get list(){ return [this.data]; }};
 }
-const SOURCES = [['Google Books', fromGoogle], ['Open Library', fromOpenLibrary]];
+// Open Library — первой: её ответ привязан к ISBN; Google для российских книг ошибается чаще.
+const SOURCES = [['Open Library', fromOpenLibrary], ['Google Books', fromGoogle]];
 
 /* Один ISBN может принадлежать нескольким книгам: издательства переиспользуют номера, сборники
  * идут под ISBN одной из книг (Пелевин: 978-5-264-00005-8 — три разные книги в Open Library).
@@ -175,6 +179,7 @@ async function lookupISBN(isbn13){
       if(!cands.some(x => sameTitle(x.title, c.title))) cands.push(c);
     }
   }
+  if(cands.some(c => !c.suspect)) for(let i = cands.length - 1; i >= 0; i--) if(cands[i].suspect) cands.splice(i, 1);
   if(cands.length && !tried.some(t => t.st === 'unavailable')) localStorage.setItem(cacheKey, JSON.stringify(cands));
   return {data:cands[0] || null, candidates:cands, tried};
 }
@@ -319,7 +324,20 @@ async function processCode(raw, {fromCamera, force=false}){
     const {data, candidates, tried} = await lookupISBN(isbn);
     const why = triedText(tried);
 
-    if(candidates.length > 1){
+    if(candidates.length && candidates.every(c => c.suspect)){
+      flash('dup');
+      waitingChoice = true;
+      const c = candidates[0];
+      showLast(`<b>Нашлось только у Google:</b> ${esc(c.title)}${c.authors ? ' — ' + esc(c.authors) : ''}. Это она?`,
+        `Запись электронной площадки (${c.publisher}) — там часто чужие книги с тем же ISBN. ` + why, [
+        ['Да, это она', async () => { const b = await saveFound(Object.assign({}, c, {picked: 1}));
+            addSeries({isbn, uid:b.uid, title:b.title, state:'saved'}); doneChoice('✓ Сохранено: ' + b.title); }],
+        ['Допишу потом', async () => { const b = await savePending(isbn);
+            addSeries({isbn, uid:b.uid, title:displayTitle(b), state:'pending'}); doneChoice('Сохранено в «допишу потом»'); }],
+        ['Вписать сейчас', () => { waitingChoice = false; openForm({isbn13:isbn, location:seriesLocation(), genre:seriesGenre()}, {source:'manual', isNew:true, why}); }],
+        ['Пропустить', () => { addSeries({isbn, title:'ISBN ' + fmtISBN(isbn), state:'skipped'}); doneChoice('Пропущено'); }],
+      ]);
+    } else if(candidates.length > 1){
       flash('dup');
       waitingChoice = true;
       const label = c => c.title.slice(0, 48) + (c.year ? ', ' + c.year : '');
@@ -610,8 +628,14 @@ async function retryPending({silent=false}={}){
     const {candidates:cands, tried} = await lookupISBN(b.isbn13);
     const unav = anyUnavailable(tried);
     if(unav) unavailable = true;
+    const doubtful = cands.length && cands.every(c => c.suspect);
     if(b.pending){
-      if(cands.length === 1){ applyData(b, cands[0]); found++; }
+      if(doubtful){
+        const note = `[по ISBN ${b.isbn13} только Google/${cands[0].publisher}: «${cands[0].title}» — часто чужая книга, сверьте]`;
+        if(!(b.notes || '').includes(note)) addNote(b, note); else { still++; continue; }
+        still++;
+      }
+      else if(cands.length === 1){ applyData(b, cands[0]); found++; }
       else if(cands.length > 1){
         const note = `[под ISBN ${b.isbn13} в каталогах разные книги: ${variants(cands)} — впишите по обложке]`;
         if(!(b.notes || '').includes(note)) addNote(b, note); else { still++; continue; }
@@ -620,20 +644,21 @@ async function retryPending({silent=false}={}){
       else { still++; continue; }
     } else {
       if(!cands.length && unav) continue;                 // источник молчит — решать не по чему
-      if(cands.length === 1 && sameTitle(cands[0].title, b.title)){
+      if(cands.length === 1 && !doubtful && sameTitle(cands[0].title, b.title)){
         b.isbn_checked = 2; ok++; await putBook(b); continue;
       }
       // что приложение записало само (кэш v1/v2 — 'isbn:', v3 — 'isbn2:'); не совпало с записью — правили руками
       let old = null;
       for(const k of ['isbn:', 'isbn2:']) try { old = old || JSON.parse(localStorage.getItem(k + b.isbn13) || 'null'); } catch(_){}
       const untouched = old && sameTitle(old.title, b.title);        // не правили руками
-      if(untouched && cands.length <= 1){
+      if(untouched && cands.length <= 1 && !doubtful){
         addNote(b, wrongNote(b));
         if(cands.length){ applyData(b, cands[0]); }
         else { BOOK_FIELDS.forEach(f => b[f] = f === 'year' || f === 'pages' ? null : ''); b.pending = 1; b.isbn_checked = 2; }
         fixed++;
       } else {
-        addNote(b, cands.length ? `[по ISBN ${b.isbn13} каталоги дают: ${variants(cands)} — сверьте с обложкой]`
+        addNote(b, doubtful ? `[по ISBN ${b.isbn13} только Google/${cands[0].publisher} — часто чужая книга, сверьте с обложкой]`
+                 : cands.length ? `[по ISBN ${b.isbn13} каталоги дают: ${variants(cands)} — сверьте с обложкой]`
                                 : `[по ISBN ${b.isbn13} Google эту книгу не подтвердил — сверьте с обложкой]`);
         b.isbn_checked = 2; b.needs_review = 1; flagged++;
       }

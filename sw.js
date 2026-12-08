@@ -4,7 +4,7 @@
  * версию приложения (обновления доходят сразу), без связи — последнюю сохранённую.
  * Запросы к API книг и CDN не трогаем: их кэширует сам app.js.
  */
-const CACHE = 'lib-shell-v5';
+const CACHE = 'lib-shell-v6';
 const SHELL = ['./', 'index.html', 'app.js', 'styles.css', 'manifest.webmanifest', 'icon.svg'];
 const NET_TIMEOUT = 4000;
 
