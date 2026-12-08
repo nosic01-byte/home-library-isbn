@@ -9,10 +9,10 @@
  *  — все данные лежат в IndexedDB на телефоне и никуда сами не уходят.
  */
 'use strict';
-import * as OCR from './ocr.js?v=10';
+import * as OCR from './ocr.js?v=11';
 /* Номер версии. При выпуске поднять здесь (и в импорте ocr.js?v= выше), в version.json,
  * в index.html (app.js?v=) и в sw.js (CACHE). */
-const APP_VERSION = 10;
+const APP_VERSION = 11;
 
 /* ───────────────────────── справочники ───────────────────────── */
 const GENRES = ['Художественная литература','Фантастика','История','Бизнес и саморазвитие',
@@ -166,20 +166,30 @@ const SOURCES = [['Open Library', fromOpenLibrary], ['Google Books', fromGoogle]
 /* Один ISBN может принадлежать нескольким книгам: издательства переиспользуют номера, сборники
  * идут под ISBN одной из книг (Пелевин: 978-5-264-00005-8 — три разные книги в Open Library).
  * Поэтому опрашиваются все источники, и если они называют разные книги — выбирает человек. */
-const CACHE_PREFIX = 'isbn3:';
+const CACHE_PREFIX = 'isbn4:';   // v11: новое сравнение названий — старые развилки из кэша не берём
 const sameTitle = (a, b) => normText(a) === normText(b);
 /* Одна книга у разных каталогов пишется по-разному: «Transhumanism Inc.» и «TRANSHUMANISM INC.
- * (Трансгуманизм Inc.)». Считаем одной, если одно название начинается с другого и хвост короткий
- * (до 3 слов). Длинный хвост — это уже сборник («Омон Ра. Жизнь насекомых. Затворник…»), не склеиваем. */
+ * (Трансгуманизм Inc.)»; Open Library пишет русские названия латиницей («Siniĭ fonarʹ» = «Синий фонарь»,
+ * «Zhiznʹ nasekomykh» = «Жизнь насекомых»). Поэтому сравнение идёт в общей латинской записи (OCR.skel),
+ * без скобок и подзаголовка после «:»; допускается 1–2 буквы расхождения в длинных названиях и короткий хвост
+ * (до 3 слов). Длинный хвост — это уже сборник («Омон Ра. Жизнь насекомых. Затворник…»), не склеиваем.
+ * Замер 08.12.2026 на 40 ISBN Пелевина (Open Library + Google с ключом): сами сохранялись 13 из 40, стало 29+. */
+const titleKey = s => (s || '').replace(/\[[^\]]*\]|\([^)]*\)/g, ' ').split(/\s*:\s/)[0]
+  .split(/[^0-9A-Za-zА-Яа-яЁё\u0300-\u036f\ufe20-\ufe2f]+/).map(OCR.skel).filter(Boolean).join(' ');
 function sameBook(a, b){
-  const x = normText(a), y = normText(b);
+  const x = titleKey(a), y = titleKey(b);
+  if(!x || !y) return false;
   if(x === y) return true;
+  if(Math.min(x.length, y.length) >= 10 && OCR.lev(x, y) <= 2) return true;
   const [s, l] = x.length <= y.length ? [x, y] : [y, x];
   if(s.length < 4 || !l.startsWith(s + ' ')) return false;
   return l.slice(s.length).trim().split(' ').length <= 3;
 }
 const hasCyr = s => /[а-яё]/i.test(s || '');
 function mergeInto(x, c){
+  // русское название лучше латинской записи Open Library; «(Трансгуманизм Inc.)» в скобках — не повод менять
+  const main = (c.title || '').replace(/\([^)]*\)|\[[^\]]*\]/g, '');
+  if(hasCyr(main) && !hasCyr(x.title)){ x.title = c.title; if(c.subtitle) x.subtitle = c.subtitle; }
   for(const f of ['subtitle','publisher','year','pages','cover_url']) if(!x[f] && c[f]) x[f] = c[f];
   if(c.authors && (!x.authors || (!hasCyr(x.authors) && hasCyr(c.authors)))) x.authors = c.authors;
   if(!c.suspect) x.suspect = false;
@@ -361,7 +371,8 @@ async function processCode(raw, {fromCamera, force=false}){
         const b = await saveFound(data);
         const s = addSeries({isbn, uid:b.uid, title:b.title, authors:b.authors, state:'saved'});
         showLast(`<b>✓ Сохранено:</b> ${esc(b.title)}${b.authors ? ' — ' + esc(b.authors) : ''}`,
-          'Не та книга? «📷 Не та» — сфотографируйте обложку или титульный лист.',
+          (!hasCyr(b.title) && isbn.startsWith('9785') ? 'Название латиницей (так его пишет Open Library). Если на обложке по-русски — «Править» или «📷 Не та». '
+            : 'Не та книга? «📷 Не та» — сфотографируйте обложку или титульный лист.'),
           [['Править', () => openForm(b, {source:b.meta_source})], ['📷 Не та', () => formFromPhoto(b, {source:b.meta_source})],
            ['Отменить', () => undoSeries(s)]]);
       } else {
@@ -1120,4 +1131,4 @@ async function checkUpdate(){
 document.addEventListener('DOMContentLoaded', wire);
 // крючок для автотестов: прогнать код «как будто с камеры» без камеры
 window.__libTest = {processCode, allBooks, wipeBooks, putBook, retryPending, lookupISBN, fromGoogle,
-  OCR, showChoice, showSuspect, setPhoto: fn => { photoProvider = fn; }};
+  OCR, showChoice, showSuspect, sameBook, setPhoto: fn => { photoProvider = fn; }};

@@ -121,7 +121,7 @@ export function words(s){
   return (s || '').split(/[^0-9A-Za-zА-Яа-яЁё̀-ͯ︠-︯]+/).map(skel)
     .filter(w => w.length >= 2 && !STOP.has(w));
 }
-function lev(a, b){
+export function lev(a, b){
   if(Math.abs(a.length - b.length) > 2) return 9;
   let prev = Array.from({length: b.length + 1}, (_, i) => i);
   for(let i = 1; i <= a.length; i++){
