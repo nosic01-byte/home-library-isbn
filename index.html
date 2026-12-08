@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#1f3864">
+<title>Моя библиотека</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+
+<header>
+  <h1>Моя библиотека</h1>
+  <span id="count" class="count">—</span>
+</header>
+
+<nav class="tabs">
+  <button class="tab active" data-view="scan">Сканировать</button>
+  <button class="tab" data-view="list">Каталог</button>
+  <button class="tab" data-view="export">Выгрузка</button>
+</nav>
+
+<!-- ───────────────── СКАНЕР / ВВОД ───────────────── -->
+<section id="view-scan" class="view">
+  <div id="camera-box" class="camera-box hidden">
+    <video id="video" playsinline muted></video>
+    <div class="reticle"></div>
+    <button id="btn-stop" class="btn btn-ghost">Остановить камеру</button>
+  </div>
+
+  <button id="btn-scan" class="btn btn-primary btn-big">Наведи камеру на штрихкод</button>
+  <p id="scan-hint" class="hint"></p>
+
+  <div class="or">или введите ISBN вручную</div>
+  <form id="form-isbn" class="row" autocomplete="off">
+    <input id="isbn-input" type="text" inputmode="numeric" placeholder="978-5-04-162096-7" aria-label="ISBN">
+    <button class="btn btn-primary" type="submit">Найти</button>
+  </form>
+  <p id="isbn-msg" class="msg"></p>
+
+  <!-- карточка книги -->
+  <form id="form-book" class="card hidden" autocomplete="off">
+    <div class="card-head">
+      <img id="cover" alt="" class="cover hidden">
+      <div class="card-head-text">
+        <span id="src-badge" class="badge"></span>
+        <p id="dup-warn" class="warn hidden"></p>
+      </div>
+    </div>
+
+    <label>Название<span class="req">*</span>
+      <input name="title" required>
+    </label>
+    <label>Подзаголовок
+      <input name="subtitle">
+    </label>
+    <label>Автор(ы) <small>через запятую</small>
+      <input name="authors">
+    </label>
+    <div class="grid2">
+      <label>ISBN<input name="isbn13" inputmode="numeric"></label>
+      <label>Год<input name="year" type="number" min="1500" max="2100"></label>
+    </div>
+    <div class="grid2">
+      <label>Издательство<input name="publisher"></label>
+      <label>Страниц<input name="pages" type="number" min="1"></label>
+    </div>
+    <label>Жанр<select name="genre"></select></label>
+    <label>Место хранения<select name="location"></select></label>
+    <div class="grid2">
+      <label>Формат<select name="format"></select></label>
+      <label>Статус<select name="status"></select></label>
+    </div>
+    <div class="grid2">
+      <label>Экземпляров<input name="copies" type="number" min="1" value="1"></label>
+      <label>Оценка<select name="rating">
+        <option value="">—</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option>
+      </select></label>
+    </div>
+    <label>Заметки<textarea name="notes" rows="2"></textarea></label>
+
+    <div class="row">
+      <button class="btn btn-primary" type="submit">Сохранить в каталог</button>
+      <button class="btn btn-ghost" type="button" id="btn-cancel">Отмена</button>
+    </div>
+  </form>
+
+  <button id="btn-blank" class="btn btn-ghost btn-wide">Книга без ISBN — завести вручную</button>
+</section>
+
+<!-- ───────────────── КАТАЛОГ ───────────────── -->
+<section id="view-list" class="view hidden">
+  <input id="search" type="search" placeholder="Поиск: автор, название, издательство…" aria-label="Поиск">
+  <div class="filters">
+    <select id="f-genre"><option value="">все жанры</option></select>
+    <select id="f-status"><option value="">любой статус</option></select>
+    <select id="f-sync"><option value="">все записи</option><option value="new">не выгруженные</option><option value="review">требуют проверки</option></select>
+  </div>
+  <p id="list-count" class="hint"></p>
+  <ul id="list" class="list"></ul>
+</section>
+
+<!-- ───────────────── ВЫГРУЗКА ───────────────── -->
+<section id="view-export" class="view hidden">
+  <p class="hint">Выгрузка отдаёт файл со всеми книгами. Передайте его на компьютер
+     (Telegram «Избранное», почта, провод) и запустите на ПК:<br>
+     <code>python pc/import_phone.py файл.json</code></p>
+
+  <button id="btn-export-json" class="btn btn-primary btn-wide">Выгрузить JSON (для импорта в базу)</button>
+  <button id="btn-export-csv" class="btn btn-ghost btn-wide">Выгрузить CSV (для Excel)</button>
+  <button id="btn-share" class="btn btn-ghost btn-wide">Отправить файл…</button>
+
+  <hr>
+  <p class="hint" id="sync-info"></p>
+  <button id="btn-mark" class="btn btn-ghost btn-wide">Отметить всё как выгруженное</button>
+
+  <hr>
+  <p class="hint">Прямая отправка в базу на ПК (ПК и телефон в одной сети Wi-Fi,
+     на ПК запущен <code>pc/sync_server.py</code>):</p>
+  <form id="form-sync" class="row" autocomplete="off">
+    <input id="sync-url" type="url" placeholder="http://192.168.1.50:8765">
+    <button class="btn btn-primary" type="submit">Отправить</button>
+  </form>
+  <p id="sync-msg" class="msg"></p>
+
+  <hr>
+  <details>
+    <summary>Опасно: очистить базу на телефоне</summary>
+    <button id="btn-wipe" class="btn btn-danger btn-wide">Удалить все книги с телефона</button>
+  </details>
+</section>
+
+<div id="toast" class="toast hidden"></div>
+
+<script src="app.js" type="module"></script>
+</body>
+</html>

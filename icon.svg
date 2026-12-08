@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Библиотека">
+  <rect width="512" height="512" rx="96" fill="#1f3864"/>
+  <g transform="translate(96 104)">
+    <rect x="0" y="0" width="76" height="300" rx="8" fill="#ffffff"/>
+    <rect x="92" y="24" width="76" height="276" rx="8" fill="#9ec5fe"/>
+    <rect x="184" y="48" width="76" height="252" rx="8" fill="#ffffff"/>
+    <rect x="0" y="300" width="320" height="26" rx="8" fill="#4472c4"/>
+    <g stroke="#1f3864" stroke-width="9" stroke-linecap="round">
+      <path d="M20 60h36M20 96h36M112 84h36M112 120h36M204 108h36M204 144h36"/>
+    </g>
+  </g>
+</svg>
