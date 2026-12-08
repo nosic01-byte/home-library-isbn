@@ -4,7 +4,7 @@
  * версию приложения (обновления доходят сразу), без связи — последнюю сохранённую.
  * Запросы к API книг и CDN не трогаем: их кэширует сам app.js.
  */
-const CACHE = 'lib-shell-v6';
+const CACHE = 'lib-shell-v7';
 const SHELL = ['./', 'index.html', 'app.js', 'styles.css', 'manifest.webmanifest', 'icon.svg'];
 const NET_TIMEOUT = 4000;
 
@@ -37,6 +37,6 @@ self.addEventListener('fetch', e => {
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
   e.respondWith(
     fromNetwork(e.request).catch(() =>
-      caches.match(e.request).then(hit => hit || caches.match('index.html')))
+      caches.match(e.request, {ignoreSearch: true}).then(hit => hit || caches.match('index.html')))
   );
 });

@@ -9,6 +9,8 @@
  *  — все данные лежат в IndexedDB на телефоне и никуда сами не уходят.
  */
 'use strict';
+/* Номер версии. При выпуске поднять здесь, в version.json, в index.html (app.js?v=) и в sw.js (CACHE). */
+const APP_VERSION = 7;
 
 /* ───────────────────────── справочники ───────────────────────── */
 const GENRES = ['Художественная литература','Фантастика','История','Бизнес и саморазвитие',
@@ -896,10 +898,27 @@ function wire(){
   };
 
   refreshCount();
+  $('h1').insertAdjacentHTML('beforeend', ` <small class="ver">в.${APP_VERSION}</small>`);
+  checkUpdate();
   // v3: книги, записанные раньше без сверки ISBN, перепроверяются сами при запуске
   allBooks().then(all => { if(navigator.onLine && all.some(needsRecheck)) setTimeout(() => retryPending({silent:true}), 1500); });
   if('serviceWorker' in navigator && location.protocol === 'https:')
     navigator.serviceWorker.register('sw.js').catch(e => console.warn('SW не зарегистрирован:', e.message));
+}
+/* Самообновление: телефон (особенно браузер внутри Telegram) может держать старую копию.
+ * Сверяемся с version.json на сайте мимо всех кэшей; новее — сносим кэш и перезагружаемся один раз. */
+async function checkUpdate(){
+  if(!navigator.onLine) return;
+  try {
+    const r = await fetch('version.json?t=' + Date.now(), {cache:'no-store'});
+    const v = (await r.json()).v;
+    if(!(v > APP_VERSION) || sessionStorage.getItem('upd') === String(v)) return;
+    sessionStorage.setItem('upd', String(v));
+    toast('Загружаю новую версию…', 3000);
+    if('serviceWorker' in navigator) for(const reg of await navigator.serviceWorker.getRegistrations()) await reg.unregister();
+    if(window.caches) for(const k of await caches.keys()) await caches.delete(k);
+    location.replace(location.pathname + '?v=' + v);
+  } catch(_){ /* нет version.json или сети — работаем на текущей */ }
 }
 document.addEventListener('DOMContentLoaded', wire);
 // крючок для автотестов: прогнать код «как будто с камеры» без камеры
